@@ -2310,8 +2310,11 @@ int loonggpu_device_gpu_recover(struct loonggpu_device *adev,
 	}
 
 	if (adev->family_type == CHIP_LG200) {
-		if(strcmp(job->base.sched->name, "gfx") == 0)
+		if (!job || !job->base.sched ||
+		    strcmp(job->base.sched->name, "gfx") == 0)
 			r = loonggpu_asic_reset(adev);
+		else
+			r = -EOPNOTSUPP;
 	} else {
 		r = loonggpu_device_reset(adev);
 	}

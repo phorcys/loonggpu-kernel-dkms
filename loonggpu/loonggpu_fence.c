@@ -701,7 +701,7 @@ int loonggpu_soft_pipeline_sync(struct loonggpu_ring *ring)
 		usleep_range(100,200);
 		count++;
 		if (count > 10000)
-			break;
+			return -ETIMEDOUT;
 	}
 
 	return 0;

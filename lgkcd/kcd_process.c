@@ -1016,7 +1016,8 @@ static void kcd_process_wq_release(struct work_struct *work)
 	 * destroyed. This allows any BOs to be freed without
 	 * triggering pointless evictions or waiting for fences.
 	 */
-	dma_fence_signal(p->ef);
+	if (p->ef)
+		dma_fence_signal(p->ef);
 
 	kcd_process_remove_sysfs(p);
 

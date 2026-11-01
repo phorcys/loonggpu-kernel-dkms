@@ -174,8 +174,12 @@ static struct dma_fence *loonggpu_job_dependency(struct drm_sched_job *sched_job
 		if (lg_drm_sched_dependency_optimized(fence, s_entity)) {
 			r = loonggpu_sync_fence(ring->adev, &job->sched_sync,
 					      fence, false);
-			if (r)
+			if (r) {
 				DRM_ERROR("Error adding fence (%d)\n", r);
+				dma_fence_put(fence);
+				dma_fence_set_error(&job->base.s_fence->finished, r);
+				return NULL;
+			}
 		}
 	}
 
@@ -183,8 +187,11 @@ static struct dma_fence *loonggpu_job_dependency(struct drm_sched_job *sched_job
 		r = loonggpu_vmid_grab(vm, ring, &job->sync,
 				     &job->base.s_fence->finished,
 				     job);
-		if (r)
+		if (r) {
 			DRM_ERROR("Error getting VM ID (%d)\n", r);
+			dma_fence_set_error(&job->base.s_fence->finished, r);
+			break;
+		}
 
 		fence = loonggpu_sync_get_fence(&job->sync, NULL);
 	}
@@ -214,8 +221,10 @@ static struct dma_fence *loonggpu_job_run(struct drm_sched_job *sched_job)
 	} else {
 		r = loonggpu_ib_schedule(ring, job->num_ibs, job->ibs, job,
 				       &fence);
-		if (r)
+		if (r) {
 			DRM_ERROR("Error scheduling IBs (%d)\n", r);
+			dma_fence_set_error(finished, r);
+		}
 	}
 	/* if gpu reset, hw fence will be replaced here */
 	dma_fence_put(job->fence);

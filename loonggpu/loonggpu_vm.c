@@ -601,11 +601,13 @@ int loonggpu_vm_flush(struct loonggpu_ring *ring, struct loonggpu_job *job, bool
 	pasid_mapping_needed &= ldev->gmc.gmc_funcs->emit_pasid_mapping &&
 		ring->funcs->emit_wreg;
 
-	if (!vm_flush_needed && !need_pipe_sync)
+	if (!vm_flush_needed && !need_pipe_sync && !pasid_mapping_needed)
 		return 0;
 
 	if (need_pipe_sync && (ldev->family_type == CHIP_LG200 || ldev->family_type == CHIP_LG210)) {
-		loonggpu_soft_pipeline_sync(ring);
+		r = loonggpu_soft_pipeline_sync(ring);
+		if (r)
+			return r;
 	}
 
 	if (pasid_mapping_needed)
@@ -616,7 +618,7 @@ int loonggpu_vm_flush(struct loonggpu_ring *ring, struct loonggpu_job *job, bool
 		loonggpu_ring_emit_vm_flush(ring, job->vmid, job->vm_pd_addr);
 	}
 
-	if (vm_flush_needed) {
+	if (vm_flush_needed || pasid_mapping_needed) {
 		r = loonggpu_fence_emit(ring, &fence, 0);
 		if (r)
 			return r;
