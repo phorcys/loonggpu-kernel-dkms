@@ -27,6 +27,14 @@ enum loonggpu_ip_block_type {
 	LOONGGPU_IP_BLOCK_TYPE_EPIPE,
 	LOONGGPU_IP_BLOCK_TYPE_XDMA,
 	LOONGGPU_IP_BLOCK_TYPE_DVFS,
+	/*
+	 * The compute command pipe (CPIPE) is not a separately probed IP: it
+	 * lives inside the GFX/MEC block, and no ip_block instance carries this
+	 * type.  It is appended so every other enumerator keeps its value; it
+	 * exists so the DRM compute frontend can name its IP in queries and in
+	 * loonggpu_hw_ip_to_ring_type().
+	 */
+	LOONGGPU_IP_BLOCK_TYPE_COMPUTE,
 };
 
 /**

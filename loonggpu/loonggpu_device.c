@@ -22,13 +22,16 @@
 #include <linux/firmware.h>
 #include "loonggpu_pm.h"
 #include "loonggpu_helper.h"
+#include "loonggpu_recovery.h"
 #include "loonggpu_lgkcd.h"
+#include "loonggpu_cpipe.h"
 #include "loonggpu_backlight.h"
 #include "loonggpu_gtt_mgr_helper.h"
 #include "loonggpu_dc_hdmi.h"
 #include "loonggpu_dc_crtc.h"
 
 #define LOONGGPU_RESUME_MS		2000
+#define LOONGGPU_CMD_PORT_TIMEOUT_MS	10000
 
 const char *loonggpu_family_name[] = {
 	"LoongDC",
@@ -36,6 +39,135 @@ const char *loonggpu_family_name[] = {
 	"LG200",
 	"LG210",
 };
+
+struct loonggpu_admission_facts loonggpu_admission_facts(
+	struct loonggpu_device *adev)
+{
+	struct loonggpu_admission_facts facts;
+
+	memset(&facts, 0, sizeof(facts));
+
+	if (!adev) {
+		/* Fail closed and say the strongest true thing: there is no device
+		 * to recover, so a client must stop rather than retry. */
+		facts.state = LOONGGPU_ADMISSION_OFFLINE;
+		facts.device_failed = true;
+		facts.terminal = true;
+		facts.ctx_flags = LOONGGPU_CTX_QUERY2_FLAGS_DEVICE_LOST;
+		return facts;
+	}
+
+	facts.state = atomic_read(&adev->admission_state);
+	facts.device_failed = READ_ONCE(adev->device_failed);
+	facts.quarantined = loonggpu_cpipe_resources_quarantined(adev);
+	facts.recovery_pending = loonggpu_cpipe_recovery_pending(adev);
+
+	/*
+	 * Terminal means this device instance will not run work again until the
+	 * module is reloaded: admission is offline because a reset could not
+	 * prove the previous DMA drained, or the reset chain left the device
+	 * failed.  Every other refusal is recoverable and stays retryable, so a
+	 * client does not throw its context away for a reset.
+	 */
+	facts.terminal = facts.device_failed ||
+		facts.state == LOONGGPU_ADMISSION_OFFLINE;
+
+	/* A quarantine refuses new work even though admission is still open. */
+	facts.can_submit = !facts.terminal && !facts.quarantined &&
+		facts.state == LOONGGPU_ADMISSION_OPEN;
+
+	/* Reading the state works in every state: that is how a client learns
+	 * which of the two answers above it is looking at. */
+	facts.can_query = true;
+
+	if (facts.terminal)
+		facts.ctx_flags = LOONGGPU_CTX_QUERY2_FLAGS_DEVICE_LOST;
+	else if (facts.state != LOONGGPU_ADMISSION_OPEN || facts.quarantined ||
+		 facts.recovery_pending)
+		facts.ctx_flags = LOONGGPU_CTX_QUERY2_FLAGS_RECOVERY_PENDING;
+	else
+		facts.ctx_flags = 0;
+
+	return facts;
+}
+
+int loonggpu_admission_read_lock(struct loonggpu_device *adev, u64 *epoch)
+{
+	/* Producers can arrive with BO reservations held. Never sleep behind
+	 * a recovery writer while another reader waits for one of those BOs. */
+	if (!down_read_trylock(&adev->admission_lock))
+		return -EAGAIN;
+	if (!loonggpu_admission_facts(adev).can_submit) {
+		up_read(&adev->admission_lock);
+		return -EAGAIN;
+	}
+	if (epoch)
+		*epoch = atomic64_read(&adev->admission_epoch);
+	return 0;
+}
+
+void loonggpu_admission_read_unlock(struct loonggpu_device *adev)
+{
+	up_read(&adev->admission_lock);
+}
+
+void loonggpu_admission_close(struct loonggpu_device *adev,
+			      enum loonggpu_admission_state state)
+{
+	down_write(&adev->admission_lock);
+	atomic64_inc(&adev->admission_epoch);
+	atomic_set(&adev->admission_state, state);
+	up_write(&adev->admission_lock);
+
+	/* Say it in words: from the outside this state looks like a driver that
+	 * stopped working, with submissions coming back -EAGAIN and fences that
+	 * stop completing.  It is a decision, not a fault, and the only way out
+	 * is a reload. */
+	if (state == LOONGGPU_ADMISSION_OFFLINE)
+		dev_err(adev->dev,
+			"device is offline (%s): the reset could not prove the previous DMA drained, so nothing is admitted until the module is reloaded. Teardown (GEM close, VA clear) continues locally; clients see -EAGAIN from cs_submit.\n",
+			loonggpu_offline_reason_name(adev->offline_reason));
+}
+
+void loonggpu_admission_open(struct loonggpu_device *adev)
+{
+	down_write(&adev->admission_lock);
+	atomic64_inc(&adev->admission_epoch);
+	atomic_set(&adev->admission_state, LOONGGPU_ADMISSION_OPEN);
+	up_write(&adev->admission_lock);
+}
+
+/**
+ * loonggpu_device_cannot_submit - can this device still run new GPU work?
+ *
+ * False only while admission is open.  When it is not, the device is either
+ * inside a reset, failed, or - the case that matters - left offline because a
+ * reset could not prove the old DMA drained.
+ *
+ * Every teardown path has to ask this instead of submitting and reading the
+ * errno, because the errno those paths get back is -EAGAIN, a *retryable*
+ * answer that userspace retries forever, each attempt waiting out its fence
+ * timeout for a fence the CP will never write.  Nothing can read those page
+ * tables again, so clearing them is not required - freeing the bookkeeping
+ * locally is.
+ */
+bool loonggpu_device_cannot_submit(struct loonggpu_device *adev)
+{
+	return !loonggpu_admission_facts(adev).can_submit;
+}
+
+static void loonggpu_admission_reset_begin(struct loonggpu_device *adev)
+{
+	/* One coherent boundary for every reader: the epochs and the reset
+	 * counter move under the write lock, so a 64-bit execution identity is
+	 * read without tearing.  The legacy counter stays diagnostic. */
+	down_write(&adev->admission_lock);
+	atomic64_inc(&adev->admission_epoch);
+	atomic64_inc(&adev->reset_epoch);
+	atomic_inc(&adev->gpu_reset_counter);
+	atomic_set(&adev->admission_state, LOONGGPU_ADMISSION_CLOSED);
+	up_write(&adev->admission_lock);
+}
 
 /**
  * loonggpu_cmd_exec
@@ -48,7 +180,35 @@ const char *loonggpu_family_name[] = {
  * Return:
 
  */
-uint64_t loonggpu_cmd_exec(struct loonggpu_device *adev, uint32_t cmd, uint32_t arg0, uint32_t arg1)
+int loonggpu_cmd_port_lock(struct loonggpu_device *adev)
+{
+	long timeout = msecs_to_jiffies(LOONGGPU_CMD_PORT_TIMEOUT_MS);
+
+	if (atomic_cmpxchg(&adev->cmd_port_busy, 0, 1) == 0)
+		return 0;
+	if (in_atomic() || irqs_disabled())
+		return -EBUSY;
+
+	do {
+		timeout = wait_event_timeout(adev->cmd_port_wait,
+					    !atomic_read(&adev->cmd_port_busy),
+					    timeout);
+		if (!timeout)
+			return -ETIMEDOUT;
+	} while (atomic_cmpxchg(&adev->cmd_port_busy, 0, 1) != 0);
+
+	return 0;
+}
+
+void loonggpu_cmd_port_unlock(struct loonggpu_device *adev)
+{
+	smp_mb__before_atomic();
+	atomic_set(&adev->cmd_port_busy, 0);
+	wake_up_all(&adev->cmd_port_wait);
+}
+
+uint64_t loonggpu_cmd_exec_locked(struct loonggpu_device *adev, uint32_t cmd,
+				 uint32_t arg0, uint32_t arg1)
 {
 	uint64_t ret;
 
@@ -69,6 +229,18 @@ uint64_t loonggpu_cmd_exec(struct loonggpu_device *adev, uint32_t cmd, uint32_t 
 	ret = readl(((void __iomem *)adev->rmmio) + LOONGGPU_RETURN0);
 	ret |= (uint64_t)readl(((void __iomem *)adev->rmmio) + LOONGGPU_RETURN1)<<32;
 
+	return ret;
+}
+
+uint64_t loonggpu_cmd_exec(struct loonggpu_device *adev, uint32_t cmd,
+			  uint32_t arg0, uint32_t arg1)
+{
+	uint64_t ret;
+
+	if (loonggpu_cmd_port_lock(adev))
+		return ~0ULL;
+	ret = loonggpu_cmd_exec_locked(adev, cmd, arg0, arg1);
+	loonggpu_cmd_port_unlock(adev);
 	return ret;
 }
 
@@ -103,12 +275,6 @@ uint32_t loonggpu_mm_rreg(struct loonggpu_device *adev, uint32_t reg,
 	return ret;
 }
 
-/*
- * MMIO register read with bytes helper functions
- * @offset:bytes offset from MMIO start
- *
-*/
-
 /**
  * loonggpu_mm_rreg8 - read a memory mapped IO register
  *
@@ -124,14 +290,8 @@ uint8_t loonggpu_mm_rreg8(struct loonggpu_device *adev, uint32_t offset)
 	BUG();
 }
 
-/*
- * MMIO register write with bytes helper functions
- * @offset:bytes offset from MMIO start
- * @value: the value want to be written to the register
- *
-*/
 /**
- * loonggpu_mm_wreg8 - read a memory mapped IO register
+ * loonggpu_mm_wreg8 - write a memory mapped IO register
  *
  * @adev: loonggpu_device pointer
  * @offset: byte aligned register offset
@@ -238,7 +398,6 @@ void loonggpu_device_program_register_sequence(struct loonggpu_device *adev,
  * @adev: loonggpu_device pointer
  *
  * Resets the GPU using the pci config reset sequence.
- * Only applicable to asics prior to vega10.
  */
 void loonggpu_device_pci_config_reset(struct loonggpu_device *adev)
 {
@@ -372,8 +531,8 @@ void loonggpu_device_vram_location(struct loonggpu_device *adev,
  *
  * Function will place try to place GART before or after VRAM.
  *
- * If GART size is bigger than space left then we ajust GART size.
- * Thus function will never fails.
+ * If the GART size is bigger than the space left it is reduced.
+ * The function never fails.
  */
 void loonggpu_device_gart_location(struct loonggpu_device *adev,
 				 struct loonggpu_gmc *mc)
@@ -394,8 +553,8 @@ void loonggpu_device_gart_location(struct loonggpu_device *adev,
 			dev_warn(adev->dev, "limiting GART\n");
 			mc->gart_size = size_af;
 		}
-		/* VCE doesn't like it when BOs cross a 4GB segment, so align */
-		/* the GART base on a 4GB boundary as well. */
+		/* BOs must not cross a 4GB segment, so align the GART base on a
+		 * 4GB boundary as well. */
 		mc->gart_start = ALIGN(mc->vram_end + 1, 0x100000000ULL);
 	}
 
@@ -420,9 +579,9 @@ void loonggpu_device_gart_location(struct loonggpu_device *adev,
  *
  * @adev: loonggpu_device pointer
  *
- * Try to resize FB BAR to make all VRAM CPU accessible. We try very hard not
- * to fail, but if any of the BARs is not accessible after the size we abort
- * driver loading by returning -ENODEV.
+ * Try to resize the FB BAR so that all of VRAM is CPU accessible.  If any of
+ * the BARs is not accessible after the resize, abort driver loading by
+ * returning -ENODEV.
  */
 int loonggpu_device_resize_fb_bar(struct loonggpu_device *adev)
 {
@@ -449,13 +608,14 @@ int loonggpu_device_resize_fb_bar(struct loonggpu_device *adev)
 	if (!res)
 		return 0;
 
-	/* Disable memory decoding while we change the BAR addresses and size */
+	/* Disable memory decoding while the BAR addresses and size change */
 	pci_read_config_word(adev->pdev, PCI_COMMAND, &cmd);
 	pci_write_config_word(adev->pdev, PCI_COMMAND,
 			      cmd & ~PCI_COMMAND_MEMORY);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-	/* TODO: do we need to preserve some BAR(s) via the 4th parameter?  */
+	/* TODO: whether the BARs have to be preserved through the 4th
+	 * argument. */
 	r = pci_resize_resource(adev->pdev, 0, rbar_size, 0);
 #else
 	pci_release_resource(adev->pdev, 3);
@@ -471,9 +631,7 @@ int loonggpu_device_resize_fb_bar(struct loonggpu_device *adev)
 
 	pci_assign_unassigned_bus_resources(adev->pdev->bus);
 
-	/* When the fb BAR isn't available we have no chance of
-	 * using the device.
-	 */
+	/* Without the fb BAR the device cannot be used. */
 	if ((pci_resource_flags(adev->pdev, 0) & IORESOURCE_UNSET))
 		return -ENODEV;
 
@@ -511,7 +669,6 @@ bool loonggpu_device_skip_hw_access(struct loonggpu_device *adev)
 	return adev->doorbell.is_enabled;
 }
 
-/* if we get transitioned to only one device, take VGA back */
 /**
  * loonggpu_device_vga_set_decode - enable/disable vga decode
  *
@@ -538,15 +695,12 @@ static unsigned int loonggpu_device_vga_set_decode(lg_vga_set_decode_args)
  * @adev: loonggpu_device pointer
  *
  * Validates the vm block size specified via module parameter.
- * The vm block size defines number of bits in page table versus page directory,
- * a page is 4KB so we have 12 bits offset, minimum 9 bits in the
- * page table and the remaining bits are in the page directory.
+ * The vm block size defines number of bits in page table versus page directory:
+ * a page is 4KB, leaving 12 bits of offset, at least 9 bits in the page table
+ * and the remaining bits in the page directory.
  */
 static void loonggpu_device_check_block_size(struct loonggpu_device *adev)
 {
-	/* defines number of bits in page table versus page directory,
-	 * a page is 4KB so we have 12 bits offset, minimum 9 bits in the
-	 * page table and the remaining bits are in the page directory */
 	if (loonggpu_vm_block_size == -1)
 		return;
 
@@ -884,7 +1038,8 @@ static int loonggpu_device_ip_init(struct loonggpu_device *adev)
 		}
 		adev->ip_blocks[i].status.sw = true;
 
-		/* need to do gmc hw init early so we can allocate gpu mem */
+		/* gmc hw init has to happen early, before gpu memory is
+		 * allocated */
 		if (adev->ip_blocks[i].version->type == LOONGGPU_IP_BLOCK_TYPE_GMC) {
 			r = loonggpu_device_vram_scratch_init(adev);
 			if (r) {
@@ -1060,13 +1215,13 @@ static int loonggpu_device_ip_fini(struct loonggpu_device *adev)
 }
 
 /**
- * loonggpu_device_ip_late_init_func_handler - work handler for clockgating
+ * loonggpu_device_ip_late_init_func_handler - deferred post-init ring tests
  *
  * @work: work_struct
  *
- * Work handler for loonggpu_device_ip_late_set_cg_state.  We put the
- * clockgating setup into a worker thread to speed up driver init and
- * resume from suspend.
+ * Runs the IB ring test and the XDMA loop test a while after init, so that
+ * neither driver load nor resume from suspend waits for them.  The body of
+ * the handler is currently compiled out.
  */
 static void loonggpu_device_ip_late_init_func_handler(struct work_struct *work)
 {
@@ -1354,12 +1509,23 @@ int loonggpu_device_init(struct loonggpu_device *adev,
 	adev->gmc.gmc_funcs = NULL;
 	adev->fence_context = dma_fence_context_alloc(LOONGGPU_MAX_RINGS);
 
+	/*
+	 * Resolve the documented "auto" value of the gpu_recovery parameter.
+	 * MODULE_PARM_DESC documents -1 as "leave it to the platform", which on
+	 * bare metal means enabled, but both users of the setting treat a
+	 * negative value as "recovery disabled".  Unresolved, gpu_recovery=-1
+	 * makes the driver refuse to reset a hung GPU, so a timed-out job is
+	 * never retired and every fence waiter blocks forever.
+	 */
+	if (loonggpu_gpu_recovery == -1)
+		loonggpu_gpu_recovery = 1;
+
 	DRM_INFO("initializing kernel modesetting (%s 0x%04X:0x%04X 0x%04X:0x%04X 0x%02X).\n",
 		 loonggpu_family_name[adev->family_type], pdev->vendor, pdev->device,
 		 pdev->subsystem_vendor, pdev->subsystem_device, pdev->revision);
 
-	/* mutex initialization are all done here so we
-	 * can recall function without having locking issues */
+	/* all mutexes are initialised here, so this function can be called
+	 * again without locking problems */
 	atomic_set(&adev->irq.ih.lock, 0);
 	mutex_init(&adev->firmware.mutex);
 	mutex_init(&adev->gfx.gpu_clock_mutex);
@@ -1368,6 +1534,12 @@ int loonggpu_device_init(struct loonggpu_device *adev,
 	mutex_init(&adev->mn_lock);
 	hash_init(adev->mn_hash);
 	mutex_init(&adev->lock_reset);
+	init_rwsem(&adev->admission_lock);
+	atomic64_set(&adev->admission_epoch, 1);
+	atomic64_set(&adev->reset_epoch, 0);
+	atomic_set(&adev->admission_state, LOONGGPU_ADMISSION_OPEN);
+	atomic_set(&adev->cmd_port_busy, 0);
+	init_waitqueue_head(&adev->cmd_port_wait);
 	spin_lock_init(&adev->dc_mmio_lock);
 
 	loonggpu_device_check_arguments(adev);
@@ -1419,6 +1591,8 @@ int loonggpu_device_init(struct loonggpu_device *adev,
 	}
 
 	adev->rmmio = ioremap(adev->rmmio_base, adev->rmmio_size);
+	if (adev->rmmio == NULL)
+		return -ENOMEM;
 
 	if (adev->family_type == CHIP_LG210) {
 		loonggpu_device_lg2xx_early_init(adev);
@@ -1426,9 +1600,6 @@ int loonggpu_device_init(struct loonggpu_device *adev,
 		adev->rmmio += LG2XX_EC132_OFFSET;
 	}
 
-	if (adev->rmmio == NULL) {
-		return -ENOMEM;
-	}
 	DRM_INFO("register mmio base: 0x%08X\n", (uint32_t)adev->rmmio_base);
 	DRM_INFO("register mmio size: %u\n", (unsigned)adev->rmmio_size);
 
@@ -1470,9 +1641,9 @@ int loonggpu_device_init(struct loonggpu_device *adev,
 		return r;
 
 	if (adev->family_type != CHIP_LG210) {
-		/* if we have > 1 VGA cards, then disable the loonggpu VGA resources */
-		/* this will fail for cards that aren't VGA class devices, just
-		 * ignore it */
+		/* with more than one VGA card, disable the loonggpu VGA
+		 * resources; this fails for cards that are not VGA class
+		 * devices, and the failure is ignored */
 		lg_vga_client_register(adev->loongson_dc, adev, NULL, loonggpu_device_vga_set_decode);
 		vga_switcheroo_register_client(adev->pdev,
 					       &loonggpu_switcheroo_ops, runtime);
@@ -1756,6 +1927,8 @@ int loonggpu_device_suspend(struct drm_device *dev, bool suspend, bool notify_cl
 	loonggpu_lgkcd_suspend(adev, false);
 
 	r = loonggpu_device_ip_suspend_phase1(adev);
+	if (r)
+		return r;
 
 	r = mutex_lock_interruptible(&dev->filelist_mutex);
 	if (r)
@@ -1823,6 +1996,8 @@ int loonggpu_device_resume(struct drm_device *dev, bool resume, bool notify_clie
 
 	for (i = 0; i < 2; i++) {
 		dc_crtc = adev->dc->link_info[i].crtc;
+		if (!dc_crtc)
+			continue;
 		if (adev->i2c[i]) {
 			dc_interface_i2c_set(dc_crtc, adev->i2c[i]->gpio_i2c);
 			if (dc->hw_ops->dc_i2c_resume)
@@ -1898,18 +2073,17 @@ int loonggpu_device_resume(struct drm_device *dev, bool resume, bool notify_clie
 		ls_bl = adev->mode_info.backlights[i];
 		if (ls_bl && ls_bl->power)
 			ls_bl->power(ls_bl, true);
+		if (!dc_crtc)
+			continue;
 		acrtc = adev->mode_info.crtcs[i];
 		dc->hw_ops->crtc_enable(dc_crtc, true);
 	}
 
 	/*
-	 * Most of the connector probing functions try to acquire runtime pm
-	 * refs to ensure that the GPU is powered on when connector polling is
-	 * performed. Since we're calling this from a runtime PM callback,
-	 * trying to acquire rpm refs will cause us to deadlock.
-	 *
-	 * Since we're guaranteed to be holding the rpm lock, it's safe to
-	 * temporarily disable the rpm helpers so this doesn't deadlock us.
+	 * Connector probing acquires runtime pm references to keep the GPU
+	 * powered while polling.  Called from a runtime PM callback those
+	 * references would deadlock, so the rpm helpers are disabled around
+	 * the call: the rpm lock is held here.
 	 */
 #ifdef CONFIG_PM
 	dev->dev->power.disable_depth++;
@@ -2180,22 +2354,115 @@ static int loonggpu_device_handle_vram_lost(struct loonggpu_device *adev)
 	return (r > 0) ? 0 : 1;
 }
 
+/*
+ * Bounds the reset retry loop in loonggpu_device_reset(), so that a device
+ * which cannot pass the IB ring test is reported as failed instead of being
+ * reset forever.
+ */
+#define LOONGGPU_MAX_RETRY_LIMIT 2
+
+/*
+ * Re-push the GPIPE CP firmware after an asic reset.  A GPIPE reset leaves the
+ * CP microcontroller empty: it fetches nothing from the gfx ring afterwards,
+ * while the BGQ/GQSZ ring-reload host commands still answer, and no amount of
+ * ring reloading brings the fetch back.  Best effort: a firmware image that
+ * survived the reset fails the write-pointer verification, which is logged
+ * rather than fatal, because the caller's IB test judges the device.
+ */
+static void loonggpu_device_reload_cp_firmware(struct loonggpu_device *adev)
+{
+	int r;
+
+	if (adev->family_type == CHIP_NO_GPU)
+		return;
+
+	r = loonggpu_cp_gfx_load_microcode(adev);
+	if (r) {
+		dev_err(adev->dev,
+			"CP microcode reload after reset failed (%d); continuing so the IB test can judge\n",
+			r);
+	} else {
+		dev_info(adev->dev, "CP microcode re-pushed after reset\n");
+	}
+
+	r = loonggpu_cp_enable(adev, true);
+	if (r)
+		dev_err(adev->dev, "CP re-enable after reset failed (%d)\n", r);
+}
+
+/*
+ * Run just the display block's suspend so that its resume has an atomic state
+ * to restore.  The full reset path gets this from loonggpu_device_ip_suspend();
+ * the CPIPE path resets the pipes alone, and without it the display comes back
+ * with no plane programming and the compositor freezes on its next flip.  Best
+ * effort: a display that cannot be suspended must not stop a GPU reset.
+ */
+static void loonggpu_display_suspend_for_reset(struct loonggpu_device *adev)
+{
+	unsigned int b;
+
+	for (b = 0; b < adev->num_ip_blocks; b++) {
+		struct loonggpu_ip_block *block = &adev->ip_blocks[b];
+		int dr;
+
+		if (!block->version ||
+		    block->version->type != LOONGGPU_IP_BLOCK_TYPE_DCE ||
+		    !block->version->funcs || !block->version->funcs->suspend)
+			continue;
+		dr = block->version->funcs->suspend(adev);
+		dev_info(adev->dev, "display suspend before reset returned %d\n",
+			 dr);
+		/*
+		 * The suspend just disabled this block with at least one flip
+		 * possibly still queued; the reset that follows guarantees its
+		 * completion interrupt never arrives.  Drop that state now, so
+		 * the first commit after the resume can arm a new flip instead
+		 * of WARNing "already busy" and leaving userspace to wait out
+		 * its flip_done timeout.
+		 */
+		loonggpu_dc_flip_abort_pending(adev);
+		break;
+	}
+}
+
 /**
  * loonggpu_device_reset - reset ASIC/GPU for bare-metal or passthrough
  *
  * @adev: loonggpu device pointer
  *
- * attempt to do soft-reset or full-reset and reinitialize Asic
- * return 0 means succeeded otherwise failed
+ * Try a soft reset and fall back to a full one, reinitialising the asic.
+ * Returns 0 on success, negative error code on failure.
  */
 static int loonggpu_device_reset(struct loonggpu_device *adev)
 {
 	bool need_full_reset, vram_lost = 0;
+	bool flr_attempted = false;
+	int retry_limit = LOONGGPU_MAX_RETRY_LIMIT;
 	int r;
 
 	need_full_reset = loonggpu_device_ip_need_full_reset(adev);
 
+	/*
+	 * A manual recovery request can only choose between the paths this
+	 * function already has, and it is one-shot: the request is consumed here
+	 * whether or not the chosen path succeeds, so a soft attempt that falls
+	 * through to a full reset is logged as such.
+	 */
+	if (adev->reset_force_path == LOONGGPU_RESET_PATH_FULL)
+		need_full_reset = true;
+	else if (adev->reset_force_path == LOONGGPU_RESET_PATH_SOFT)
+		need_full_reset = false;
+	adev->reset_force_path = LOONGGPU_RESET_PATH_NONE;
+
 	if (!need_full_reset) {
+		/*
+		 * A per-IP soft reset acknowledges and stops nothing this driver
+		 * can name (loonggpu_reset_path_mask() returns 0 for it).  The
+		 * path is recorded here rather than at the call site so the proof
+		 * stays honest when the soft attempt fails and the full reset
+		 * follows.
+		 */
+		adev->reset_proof.path = LOONGGPU_RESET_PATH_SOFT;
 		loonggpu_device_ip_pre_soft_reset(adev);
 		r = loonggpu_device_ip_soft_reset(adev);
 		loonggpu_device_ip_post_soft_reset(adev);
@@ -2206,6 +2473,7 @@ static int loonggpu_device_reset(struct loonggpu_device *adev)
 	}
 
 	if (need_full_reset) {
+		adev->reset_proof.path = LOONGGPU_RESET_PATH_FULL;
 		r = loonggpu_device_ip_suspend(adev);
 
 retry:
@@ -2216,6 +2484,16 @@ retry:
 			r = loonggpu_device_ip_resume_phase1(adev);
 			if (r)
 				goto out;
+
+			/*
+			 * Re-push the CP firmware between phase1 and phase2,
+			 * where amdgpu reloads its firmware after a reset.  The
+			 * driver otherwise pushes it only at boot and in the S3
+			 * path, and a GPIPE reset leaves the CP microcontroller
+			 * empty.  Best effort: the IB test below still judges
+			 * the device.
+			 */
+			loonggpu_device_reload_cp_firmware(adev);
 
 			vram_lost = loonggpu_device_check_vram_lost(adev);
 			if (vram_lost) {
@@ -2233,17 +2511,75 @@ retry:
 
 			if (vram_lost)
 				loonggpu_device_fill_reset_magic(adev);
+
+			/*
+			 * Restart KCD before judging the device.  LGKCD is not
+			 * an IP block, so the resume phases never bring the DQM
+			 * (HIQ, "load kq base") back; without this the IB test
+			 * below runs against a CP whose kernel queue was
+			 * unmapped by pre_reset and fails forever, and every
+			 * retry re-fails the same way.  The pending guard keeps
+			 * the pairing with pre_reset exactly once across the
+			 * internal retries: post_reset restarts the DQM and must
+			 * not run twice back-to-back.
+			 */
+			r = loonggpu_lgkcd_post_reset_if_pending(adev);
+			if (r)
+				goto out;
 		}
 	}
 
 out:
 	if (!r) {
+		/*
+		 * Re-program every registered IRQ source before judging the
+		 * device, as amdgpu does immediately before its IB ring tests.
+		 * A fault can leave a source masked - the fence source of the
+		 * GFX ring, say - and then the IB test's fence never signals
+		 * and a healthy GPU is declared failed.
+		 */
+		loonggpu_irq_gpu_reset_resume_helper(adev);
 		r = loonggpu_ib_ring_tests(adev);
 		if (r) {
 			dev_err(adev->dev, "ib ring test failed (%d).\n", r);
-			r = loonggpu_device_ip_suspend(adev);
-			need_full_reset = true;
-			goto retry;
+			/*
+			 * Bound the retry: a device that cannot pass the IB test
+			 * would otherwise be reset every couple of seconds
+			 * forever, underneath the running desktop, and no
+			 * recovery above it could ever succeed.  When the budget
+			 * is gone, report the failure instead of retrying.
+			 */
+			if (retry_limit-- > 0) {
+				r = loonggpu_device_ip_suspend(adev);
+				need_full_reset = true;
+				goto retry;
+			}
+			/*
+			 * Last resort, once.  After this fault class the GPIPE CP
+			 * is alive (FW_VER matches boot, STATUS=GSCMD_STS_DONE,
+			 * EC_CTRL enabled) but its pipes report permanently busy
+			 * (IP_STATE=0x18, the DVFS load sensor's register) and
+			 * never fetch again: GPIPE RESET, a CP firmware re-push,
+			 * the UBGQ+BGQ+GQSZ re-bind, MMU/GART re-enable and a
+			 * full FTLB flush all execute and none of them revives
+			 * the fetch.  A PCI function-level reset cannot help
+			 * either, because this SoC-integrated device has no FLR
+			 * capability, and a D3 power cycle oopses dc_resume
+			 * afterwards, because D3hot invalidates mappings and
+			 * display state that only a full S3 suspend/resume pair
+			 * rebuilds.  So no escalation is attempted: the CP's
+			 * post-fault latch is cleared only by platform power
+			 * (S3 or reboot), and the device is declared failed.
+			 */
+			if (!flr_attempted) {
+				flr_attempted = true;
+				dev_err(adev->dev,
+					"ib ring test still failing after pipe-level resets; the CP latch needs platform power (S3/reboot) - no safe in-driver escalation exists\n");
+			}
+			adev->device_failed = true;
+			dev_err(adev->dev,
+				"ib ring test still failing after %d reset retries; leaving the device failed\n",
+				LOONGGPU_MAX_RETRY_LIMIT);
 		}
 	}
 
@@ -2253,12 +2589,51 @@ out:
 	return r;
 }
 
+/*
+ * Bring one IP block back the way suspend/resume do, for a recovery that found
+ * the block's ring parked.  Returns true when the call reported success, i.e.
+ * when re-testing is worth the time.
+ */
+static bool loonggpu_recover_reinit_ip_block(struct loonggpu_device *adev,
+					     int type)
+{
+	int i;
+
+	for (i = 0; i < adev->num_ip_blocks; i++) {
+		int r;
+
+		if (adev->ip_blocks[i].version->type != type)
+			continue;
+
+		/*
+		 * .resume is the full re-initialisation for the blocks this
+		 * helper serves - gfx_resume() calls gfx_hw_init() and
+		 * xdma_resume() calls xdma_hw_init() - so calling hw_init
+		 * first would run the same init twice, as amdgpu's ip resume
+		 * phases avoid.
+		 */
+		r = adev->ip_blocks[i].version->funcs->resume(adev);
+		if (r) {
+			dev_err(adev->dev,
+				"IP block %d re-init failed (%d); the recovery cannot be trusted\n",
+				type, r);
+			return false;
+		}
+
+		dev_info(adev->dev, "IP block %d re-initialised after reset\n",
+			 type);
+		return true;
+	}
+
+	return false;
+}
+
 /**
- * loonggpu_device_gpu_recover - reset the asic and recover scheduler
+ * loonggpu_device_gpu_recover - reset the asic and recover the scheduler
  *
  * @adev: loonggpu device pointer
- * @job: which job trigger hang
- * @force: forces reset regardless of loonggpu_gpu_recovery
+ * @job: which job triggered the hang
+ * @force: force a reset regardless of loonggpu_gpu_recovery
  *
  * Attempt to reset the GPU if it has hung (all asics).
  * Returns 0 for success or an error on failure.
@@ -2266,7 +2641,20 @@ out:
 int loonggpu_device_gpu_recover(struct loonggpu_device *adev,
 			      struct loonggpu_job *job, bool force)
 {
-	int i, r, resched;
+	bool manage_cpipe = false;
+	bool schedulers_parked = false;
+	struct loonggpu_ring *bad_ring = job ?
+		(job->ring ? job->ring : to_loonggpu_ring(job->base.sched)) : NULL;
+	struct drm_sched_job *bad_job = job ? &job->base : NULL;
+	enum loonggpu_ring_type bad_type = bad_ring ?
+		bad_ring->funcs->type : LOONGGPU_RING_TYPE_GFX;
+	int i, r, resched, kcd_r;
+	/*
+	 * Sampled before any state change: only work admitted up to this epoch
+	 * was in the pipe when the fault happened, so only that work may be
+	 * retired when the reset succeeds (loonggpu_job_resources_quiesce()).
+	 */
+	u64 access_epoch = atomic64_read(&adev->admission_epoch);
 
 	if (!force && !loonggpu_device_ip_check_soft_reset(adev)) {
 		DRM_INFO("No hardware hang detected. Did some blocks stall?\n");
@@ -2278,83 +2666,610 @@ int loonggpu_device_gpu_recover(struct loonggpu_device *adev,
 		return 0;
 	}
 
+	/* Join deferred LG200 timeout callbacks before taking lock_reset: a TDR
+	 * freezes its borrowed bad job under that mutex. Waiting while holding
+	 * it would invert the join and strand the removed pending-list entry. */
+	if (adev->family_type == CHIP_LG200 && !job) {
+		for (i = 0; i < LOONGGPU_MAX_RINGS; ++i)
+			if (adev->rings[i])
+				cancel_delayed_work_sync(&adev->rings[i]->sched.work_tdr);
+	}
+
 	dev_info(adev->dev, "GPU reset begin!\n");
 
 	mutex_lock(&adev->lock_reset);
-	atomic_inc(&adev->gpu_reset_counter);
+	loonggpu_admission_reset_begin(adev);
 	adev->in_gpu_reset = 1;
+	/*
+	 * This attempt's proof starts empty.  Each reset arm below records the
+	 * path it took, and only a path with a defined coverage fills
+	 * stopped_mask - a soft reset acknowledges and stops nothing.
+	 */
+	adev->offline_reason = LOONGGPU_OFFLINE_NONE;
+	memset(&adev->reset_proof, 0, sizeof(adev->reset_proof));
+	adev->reset_proof.epoch = access_epoch;
 
-	/* Block kcd */
-	loonggpu_lgkcd_pre_reset(adev);
+	/*
+	 * The reset is going ahead.  It will not retire the timed-out IB, so
+	 * mark the guilty job before touching hardware, so that a signaled
+	 * s_fence can never look successful.
+	 */
+	if (job && job->base.s_fence &&
+	    !dma_fence_is_signaled(&job->base.s_fence->finished))
+		dma_fence_set_error(&job->base.s_fence->finished, -ETIME);
+
+	/*
+	 * A device reset is forced when the manual trigger named the full or the
+	 * soft path, even on a chip whose LG200 arms take a per-pipe one.  The
+	 * request is one-shot and is consumed by loonggpu_device_reset() itself.
+	 */
+	const bool force_device_reset =
+		adev->reset_force_path == LOONGGPU_RESET_PATH_FULL ||
+		adev->reset_force_path == LOONGGPU_RESET_PATH_SOFT;
+
+	if (adev->family_type == CHIP_LG200 &&
+	    loonggpu_cpipe_topology_valid(adev)) {
+		/*
+		 * This arm runs for every reset on this chip, not only the ones
+		 * whose primitive the trigger named.  It takes the pipe out of
+		 * FAILED, and a quarantined pipe in FAILED refuses the kernel
+		 * queue's own programming, because kgd_hiq_mqd_destroy/load take
+		 * the control lock - a recovery that skipped it would be refused
+		 * by the quarantine it is clearing.  It also owns manage_cpipe,
+		 * which runs the recovery gate, loonggpu_cpipe_recovery_finish()
+		 * and the display resume.
+		 *
+		 * The domain only records which primitive this attempt intends
+		 * to use; the forced paths go through loonggpu_device_reset(),
+		 * whose primitive is the full one (a soft attempt that fails
+		 * falls through to it).
+		 */
+		r = loonggpu_cpipe_recovery_begin(adev, force_device_reset ?
+					  LOONGGPU_CPIPE_RESET_FULL :
+					  LOONGGPU_CPIPE_RESET_GPIPE);
+		if (r) {
+			dev_err(adev->dev,
+				"CPIPE is not quiesced (state %d); refusing GPU reset: %d\n",
+				adev->gfx.mec.cpipe.state, r);
+			adev->accel_working = false;
+			goto unlock_reset;
+		}
+		manage_cpipe = true;
+	}
+
+	/* Block KCD before changing either pipe's recovery state. */
+	kcd_r = loonggpu_lgkcd_pre_reset(adev);
+	if (kcd_r) {
+		r = kcd_r;
+		if (manage_cpipe)
+			loonggpu_cpipe_fail(adev);
+		goto unlock_reset;
+	}
+	if (manage_cpipe && loonggpu_cpipe_recovery_mark_resetting(adev)) {
+		r = -EINVAL;
+		loonggpu_cpipe_fail(adev);
+		goto restore_kcd;
+	}
+
+	/*
+	 * Flip to RECOVERING before the reset attempts, not after them.  The
+	 * KCD restart (loonggpu_lgkcd_post_reset_if_pending, both the call
+	 * inside loonggpu_device_reset and the restore_kcd release here)
+	 * submits on the HIQ, and the CPIPE control gate refuses RESETTING with
+	 * -EACCES, so a DQM restart under RESETTING failed every attempt with
+	 * "Failed to load HIQ MQD".  RECOVERING is the state the CPIPE path
+	 * restarts under (asic_reset -> mark_recovering -> restore_kcd), and
+	 * recovery_finish() treats "not RECOVERING" as an error.
+	 */
+	if (manage_cpipe && loonggpu_cpipe_recovery_mark_recovering(adev)) {
+		r = -EINVAL;
+		loonggpu_cpipe_fail(adev);
+		goto restore_kcd;
+	}
 
 	/* block TTM */
 	resched = lg_ttm_bo_lock_delayed_workqueue(adev);
 
-	/* block all schedulers and reset given job's ring */
+	/* Freeze callbacks/run/free workers before completing raw result fences.
+	 * Access fences and owning bundles are deliberately not completed here. */
 	for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
 		struct loonggpu_ring *ring = adev->rings[i];
 
-		if (!lg_ring_sched_thread_avai(ring))
+		if (!ring || !lg_ring_sched_thread_avai(ring))
 			continue;
+		loonggpu_fence_process(ring); /* harvest real completion first */
+		loonggpu_sched_freeze_for_reset(ring,
+			ring == bad_ring ? bad_job : NULL);
+		schedulers_parked = true;
+	}
+	for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
+		struct loonggpu_ring *ring = adev->rings[i];
 
-		lg_ring_sched_thread_park(ring);
-
-		if (job && job->base.sched == &ring->sched)
+		if (!ring || !ring->scheduler_frozen)
 			continue;
-		if (adev->family_type != CHIP_LG200) {
-			lg_drm_sched_stop(&ring->sched, job ? &job->base : NULL);
-
-			/* after all hw jobs are reset, hw fence is meaningless, so force_completion */
-			loonggpu_fence_driver_force_completion(ring);
+		loonggpu_fence_driver_force_completion(ring, NULL);
+		r = loonggpu_sched_finish_canceled(ring, -ECANCELED);
+		if (r) {
+			lg_ttm_bo_unlock_delayed_workqueue(adev, resched);
+			goto restore_kcd;
 		}
+	}
+	/* Controls and recovery copies use the same explicit direct ownership
+	 * as runtime selftests. Retained access bundles make this fail closed:
+	 * forcing result completion above did not establish DMA quiescence. */
+	for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
+		struct loonggpu_ring *ring = adev->rings[i];
+
+		if (!ring || !ring->scheduler_frozen)
+			continue;
+		/* A refused lease prevents direct copies/controls, but does not
+		 * prevent attempting the reset itself. Its ACK still cannot grant
+		 * the lease without a proven domain-stop/access transition. */
+		loonggpu_ring_direct_enter(ring);
 	}
 
 	if (adev->family_type == CHIP_LG200) {
-		if (!job || !job->base.sched ||
-		    strcmp(job->base.sched->name, "gfx") == 0)
+		/*
+		 * The XDMA rings qualify for the reset as well.  They only ever
+		 * carry kernel work (VM page-table updates), and refusing them
+		 * returns -EOPNOTSUPP and leaves the device declared lost with
+		 * the ring still stuck.  The schedulers are parked and the
+		 * fences retired before this point, so a reset here cannot
+		 * strand a waiter.
+		 */
+		enum loonggpu_ring_type type = bad_type;
+
+		if (READ_ONCE(adev->force_full_reset)) {
+			/* one-shot escalation requested by a failed gate */
+			WRITE_ONCE(adev->force_full_reset, false);
+			dev_info(adev->dev,
+				 "full device reset selected by request\n");
+			r = loonggpu_device_reset(adev); /* records its own path */
+		} else if (force_device_reset) {
+			/*
+			 * The trigger named the device-reset path.
+			 * loonggpu_device_reset() consumes the request and
+			 * records the path it actually took (SOFT, or FULL when
+			 * the soft attempt fails and falls through), so the
+			 * proof line keeps describing hardware, not intent.
+			 */
+			dev_info(adev->dev, "reset path selected by request\n");
+			r = loonggpu_device_reset(adev); /* records its own path */
+		} else if (!bad_ring ||
+			   type == LOONGGPU_RING_TYPE_GFX ||
+			   type == LOONGGPU_RING_TYPE_XDMA) {
+			/*
+			 * Suspend the display block before the reset and resume it
+			 * afterwards, the way the full path does.  dc_resume() only
+			 * restores the atomic state it finds in dc->cached_state,
+			 * and that is filled by dc_suspend()
+			 * (drm_atomic_helper_suspend); the CPIPE path runs neither,
+			 * so a resume without this re-initialises the meta table,
+			 * the bridge and the CRTC interfaces but leaves the planes
+			 * as the reset found them, and the compositor's next commit
+			 * never completes.
+			 */
+			if (manage_cpipe)
+				loonggpu_display_suspend_for_reset(adev);
+			/* this arm resets the graphics pipe and the command
+			 * processor; the other rings stay bound and nothing
+			 * rebinds them, so its coverage is gpipe|cpipe. */
+			adev->reset_proof.path = LOONGGPU_RESET_PATH_GPIPE;
 			r = loonggpu_asic_reset(adev);
-		else
+			/*
+			 * Deliberately no CP firmware reload on this path.  The
+			 * reload's cp_enable(false)/(true) toggle around
+			 * LOONGGPU_EC_CTRL also stops the fetch of every
+			 * already-bound ring (xdma, bpipe), and this path runs
+			 * no phase2 that would re-bind them.  When graphics
+			 * does not revive, the escalation takes the device
+			 * through loonggpu_device_reset(), where the reload sits
+			 * between phase1 and phase2 and phase2 re-binds every
+			 * ring afterwards.
+			 */
+		} else {
 			r = -EOPNOTSUPP;
+		}
 	} else {
-		r = loonggpu_device_reset(adev);
+		r = loonggpu_device_reset(adev); /* records its own path */
+	}
+	/*
+	 * Separate the acknowledgement from the claim.  A successful call is the
+	 * whole of the evidence this driver has, so acked_mask fills; what the
+	 * path *stops* is its defined coverage, which for a soft reset is
+	 * nothing.  The quiesce decision below reads stopped_mask, never r.
+	 */
+	if (!r) {
+		adev->reset_proof.acked_mask =
+			loonggpu_reset_path_mask(adev->reset_proof.path);
+		adev->reset_proof.stopped_mask = adev->reset_proof.acked_mask;
+	}
+	lg_ttm_bo_unlock_delayed_workqueue(adev, resched);
+
+	if (!r) {
+		unsigned int retired = 0, unproven = 0;
+
+		/*
+		 * A successful reset replaces the pipe that was executing the old
+		 * epoch, so the bundles the fault path retained may be retired
+		 * here.  They have to be: while any ring still holds one,
+		 * loonggpu_ring_direct_enter() refuses its lease, so the gate below
+		 * cannot run its control test and the admission guard at the end of
+		 * this function refuses recovery outright - without this every
+		 * fault ends in "device is offline" and a reboot.
+		 *
+		 * The proof is weaker than a domain-specific stop contract: the
+		 * reset ran and reported success, so the command processor state
+		 * and the pipes that were executing are gone and nothing can
+		 * *start* an access from the old epoch afterwards.  A fault
+		 * therefore costs the offending client its submission (-ECANCELED,
+		 * carried by the access fence) and costs the device nothing.
+		 */
+		/*
+		 * Retire a bundle only when the path that ran is defined to have
+		 * stopped that ring's domain.  "The reset returned 0" is not that
+		 * statement - a per-IP soft reset returns 0 and stops nothing this
+		 * driver can name - so the set comes from reset_proof, and the
+		 * policy decides what happens to the rest.  The counts are collected
+		 * first, so the log can name what was not covered even when the
+		 * permissive arm retires it anyway: a reader has to be able to tell
+		 * "proven" from "assumed".
+		 */
+		for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
+			struct loonggpu_ring *ring = adev->rings[i];
+			unsigned domain;
+
+			if (!ring || !loonggpu_job_resources_pending(ring))
+				continue;
+			domain = loonggpu_ring_domain_bits(ring->funcs->type);
+			if (domain & adev->reset_proof.stopped_mask)
+				continue;
+			unproven++;
+			adev->reset_proof.unproven_mask |= domain;
+		}
+		if (unproven) {
+			enum loonggpu_unproven_action action =
+				loonggpu_unproven_action(READ_ONCE(loonggpu_domain_stop_policy),
+							 false);
+
+			dev_warn(adev->dev,
+				 "reset path %d stopped 0x%x, but %u ring(s) in domain(s) 0x%x still hold access bundles; policy %u -> %s%s\n",
+				 (int)adev->reset_proof.path,
+				 adev->reset_proof.stopped_mask, unproven,
+				 adev->reset_proof.unproven_mask,
+				 READ_ONCE(loonggpu_domain_stop_policy),
+				 action == LOONGGPU_UNPROVEN_RETIRE ? "retire" :
+				 action == LOONGGPU_UNPROVEN_ESCALATE ? "escalate" : "latch",
+				 action == LOONGGPU_UNPROVEN_RETIRE ?
+				 " (every ring is retired: chosen because no stop contract has been observed on this part yet)" : "");
+			if (action != LOONGGPU_UNPROVEN_RETIRE) {
+				/*
+				 * Escalation cannot happen inside this attempt: the
+				 * reset has already run, so the only honest thing to do
+				 * is end this attempt terminal and let the next recovery
+				 * take the full path.  force_full_reset is that
+				 * one-shot request, and nothing here retires a bundle it
+				 * cannot vouch for.
+				 */
+				if (action == LOONGGPU_UNPROVEN_ESCALATE)
+					WRITE_ONCE(adev->force_full_reset, true);
+				adev->offline_reason = LOONGGPU_OFFLINE_UNQUIESCED;
+				r = -EIO;
+			}
+		}
+		for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
+			struct loonggpu_ring *ring = adev->rings[i];
+			unsigned domain;
+
+			if (!ring || !loonggpu_job_resources_pending(ring))
+				continue;
+			domain = loonggpu_ring_domain_bits(ring->funcs->type);
+			if (!r && !(domain & adev->reset_proof.stopped_mask))
+				continue;   /* latched: the bundle stays where it is */
+			loonggpu_job_resources_quiesce(ring, access_epoch);
+			retired++;
+		}
+		if (retired)
+			dev_info(adev->dev,
+				 "retired the access bundles of %u ring(s) up to epoch %llu: the reset path covers their domains\n",
+				 retired, (unsigned long long)access_epoch);
+		/*
+		 * The lease attempts further up ran while the retained bundles
+		 * were still listed, so a ring that had one kept no lease - and
+		 * the gate below needs it: lock_reset is held here, so
+		 * loonggpu_ring_test_begin() cannot take it again and its
+		 * mutex_trylock() reports -EBUSY, which is what makes the gate's
+		 * test fail.  Take the lease now that the bundles are gone; it is
+		 * released on the way out of this function either way.
+		 */
+		for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
+			struct loonggpu_ring *ring = adev->rings[i];
+
+			if (ring && ring->scheduler_frozen &&
+			    READ_ONCE(ring->direct_owner) != current)
+				loonggpu_ring_direct_enter(ring);
+		}
+
+		/*
+		 * The IB storage of the epoch that was just reset away.  A
+		 * submission hands its ring command buffer back against a fence
+		 * that only the ring's own progress can signal
+		 * (loonggpu_job_free_resources()), and the suballocator cannot
+		 * reclaim past the first block whose fence has not signalled, so a
+		 * reset leaves the whole pool pinned and the recovery's own control
+		 * test then fails with "failed to get ib".
+		 *
+		 * Released only when the proof covers every engine.  The full
+		 * device reset suspends and resumes every IP block, so nothing can
+		 * still be reading them; a per-pipe reset leaves the other rings
+		 * bound and their storage live, so it keeps it.
+		 */
+		if (adev->reset_proof.stopped_mask == LOONGGPU_DOMAIN_ENGINES) {
+			unsigned unsignaled = 0;
+			unsigned freed = loonggpu_ib_pool_retire_epoch(adev, &unsignaled);
+
+			if (freed)
+				dev_info(adev->dev,
+					 "released %u IB pool block(s) of the reset epoch (%u waited on a fence only the removed position could have signalled)\n",
+					 freed, unsignaled);
+		}
+	}
+
+restore_kcd:
+	/*
+	 * Release KCD unconditionally, whatever the reset result: pre_reset
+	 * incremented kcd_locked and stopped the DQM no matter how the reset
+	 * went, so skipping the release would leak the counter and keep every
+	 * KCD client evicted.  The pending guard makes this a no-op when the
+	 * full-reset path already released inside loonggpu_device_reset().
+	 */
+	kcd_r = loonggpu_lgkcd_post_reset_if_pending(adev);
+	if (kcd_r && !r)
+		r = kcd_r;
+
+	/*
+	 * A reset that returned success is not a working device.  Ask the
+	 * hardware to do something known-good first - the same per-ring IB test
+	 * the driver trusts at init, which submits directly and needs no
+	 * scheduler - and keep the pipe failed when it cannot, so a broken device
+	 * is reported as broken instead of being re-admitted as working.
+	 */
+	if (!r && manage_cpipe) {
+		/*
+		 * The CPIPE path never runs loonggpu_device_reset(), so the
+		 * IRQ-source re-program done there has to happen here too: this
+		 * gate's own IB test depends on the same fence sources.
+		 */
+		loonggpu_irq_gpu_reset_resume_helper(adev);
+		int test_r = loonggpu_ib_ring_tests(adev);
+
+		dev_info(adev->dev,
+			 "recovery gate: manage_cpipe=%d test_r=%d gfx_ready=%d xdma_ready=%d\n",
+			 manage_cpipe, test_r, adev->gfx.gfx_ring[0].ready,
+			 adev->xdma.instance[0].ring.ready);
+
+		/*
+		 * -EBUSY is not a hardware verdict; it is an occupied ring.
+		 * loonggpu_ring_test_ib() runs under an exclusive lease
+		 * (loonggpu_ring_test_begin() refuses while the ring has emitted
+		 * fences or pending job resources) and loonggpu_ib_ring_tests()
+		 * already declines to disable a ring that refused the lease.  The
+		 * case right after a fault is exactly that one: the offending
+		 * client's own submissions are still queued, so the gfx ring
+		 * cannot be leased, and reading "still failing" as "the reset left
+		 * the pipe broken" takes the device offline for a fault the
+		 * hardware survived.
+		 *
+		 * Treat it as "the control test did not run": keep the pipe
+		 * admitted, say so, and let the ring's own timeout judge a pipe
+		 * that really is wedged (that path re-enters recovery anyway).
+		 */
+		bool gate_skipped = (test_r == -EBUSY || test_r == -EAGAIN);
+
+		if (gate_skipped)
+			dev_warn(adev->dev,
+				 "recovery gate: the control IB test could not lease its ring (%d) - occupied, not broken; the pipe stays admitted and the ring's own timeout judges it\n",
+				 test_r);
+
+		/*
+		 * The test is also what discovers that a ring the reset left
+		 * parked did not come back, each such ring staying unready and
+		 * every later recovery failing the same way.  Re-initialise the
+		 * owning IP block through the calls suspend/resume use, then
+		 * judge the device once more.
+		 *
+		 * Run this whenever a ring is not ready, not only when the test
+		 * failed: loonggpu_ib_ring_tests() skips a ring that is not
+		 * ready, so gating on test_r alone would declare recovery
+		 * successful without having tested graphics at all.
+		 */
+		{
+			bool retried = false;
+
+			if (!adev->xdma.instance[0].ring.ready)
+				retried |= loonggpu_recover_reinit_ip_block(
+					adev, LOONGGPU_IP_BLOCK_TYPE_XDMA);
+			if (!adev->gfx.gfx_ring[0].ready)
+				retried |= loonggpu_recover_reinit_ip_block(
+					adev, LOONGGPU_IP_BLOCK_TYPE_GFX);
+			if (retried) {
+				dev_info(adev->dev,
+					 "re-testing the device after re-initialising the parked rings\n");
+				test_r = loonggpu_ib_ring_tests(adev);
+			}
+		}
+
+		/*
+		 * The per-ring software re-initialisation above does not un-park a
+		 * ring after this fault class, with gfx, xdma and bpipe all
+		 * parked.  The CPIPE-managed path resets with
+		 * loonggpu_asic_reset(), which can return success while leaving
+		 * the pipes as they were, so escalate to the full device reset the
+		 * non-CPIPE path uses and judge the device once more.
+		 */
+		if (test_r && !gate_skipped) {
+			/*
+			 * Escalating inside this recovery deadlocks: the call to
+			 * loonggpu_device_reset() (ip_suspend -> asic_reset ->
+			 * ip_resume -> loonggpu_gtt_mgr_recover) would run with
+			 * lock_reset already held.  Reset handling never nests resets
+			 * here.  Set the
+			 * flag the reset selection consults and let the deferred
+			 * recovery work start the attempt from a workqueue, outside
+			 * this critical section.
+			 */
+			WRITE_ONCE(adev->force_full_reset, true);
+			dev_err(adev->dev,
+				"gate still failing (%d); requesting a full device reset on the next recovery\n",
+				test_r);
+			if (loonggpu_cpipe_schedule_recovery(adev))
+				dev_info(adev->dev,
+					 "a full-reset recovery has been queued\n");
+		}
+
+		if (test_r && !gate_skipped) {
+			dev_err(adev->dev,
+				"post-reset verification failed (%d); keeping the CPIPE failed\n",
+				test_r);
+			r = test_r;
+		} else if (gate_skipped) {
+			dev_info(adev->dev,
+				 "post-reset verification: the graphics control test did not run (ring occupied); the rest of the gate passed\n");
+		} else {
+			dev_info(adev->dev, "post-reset verification passed\n");
+		}
+	}
+
+	/* A GPIPE_RESET response does not establish that old GFX/XDMA/firmware
+	 * DMA has drained: new control work passing is a liveness check, not a
+	 * proof that old storage is reusable.  Without a domain-specific stop
+	 * contract, retain the old bundles and keep admission offline instead of
+	 * silently reopening. */
+	if (!r && adev->family_type == CHIP_LG200) {
+		for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
+			if (adev->rings[i] && loonggpu_job_resources_pending(adev->rings[i])) {
+				dev_err(adev->dev,
+					"ring %s retains unquiesced DMA resources; refusing recovery admission\n",
+					adev->rings[i]->name);
+				r = -EOPNOTSUPP;
+				break;
+			}
+		}
+	}
+	if (manage_cpipe)
+		r = loonggpu_cpipe_recovery_finish(adev, r);
+
+	/*
+	 * Restore the display after a CPIPE-path reset.  That path resets with
+	 * loonggpu_asic_reset() alone and never runs the IP suspend/resume pair
+	 * that re-initialises every block on the full path, so the display block
+	 * is left holding the state the reset destroyed and every page flip
+	 * after the reset waits out its timeout - the desktop freeze the user
+	 * sees after a fault even though the GPU is working again.  Re-run just
+	 * the display block's resume, the single callback the full path would
+	 * have called for it, and never let its result change the reset's
+	 * verdict: a display that did not come back is worth reporting, not
+	 * worth turning a working GPU into a failed one.
+	 *
+	 * Not after the full device reset, which already resumed every IP block,
+	 * display included, in loonggpu_device_ip_resume_phase2().  The per-pipe
+	 * and soft paths run no phase2 at all, which is why they need it.
+	 */
+	if (manage_cpipe && !r &&
+	    adev->reset_proof.path != LOONGGPU_RESET_PATH_FULL) {
+		unsigned int b;
+
+		for (b = 0; b < adev->num_ip_blocks; b++) {
+			struct loonggpu_ip_block *block = &adev->ip_blocks[b];
+			int dr;
+
+			if (!block->version ||
+			    block->version->type != LOONGGPU_IP_BLOCK_TYPE_DCE ||
+			    !block->version->funcs ||
+			    !block->version->funcs->resume)
+				continue;
+			dr = block->version->funcs->resume(adev);
+			dev_info(adev->dev,
+				 "display resume after reset returned %d\n", dr);
+			loonggpu_dc_flip_abort_pending(adev);
+			/*
+			 * Ask userspace to re-modeset.  The resume above restores
+			 * the controller, but whatever commit was in flight when
+			 * the fault hit is gone, and a compositor that keeps waiting
+			 * on it paints nothing for the whole timeout.  A hotplug
+			 * makes it redo the modeset instead.
+			 */
+			if (adev->ddev)
+				drm_kms_helper_hotplug_event(adev->ddev);
+			break;
+		}
 	}
 
 	for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
 		struct loonggpu_ring *ring = adev->rings[i];
 
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
+		if (ring && READ_ONCE(ring->direct_owner) == current)
+			loonggpu_ring_direct_exit(ring);
+	}
+	for (i = 0; schedulers_parked && !r && i < LOONGGPU_MAX_RINGS; ++i) {
+		struct loonggpu_ring *ring = adev->rings[i];
 
-		/* only need recovery sched of the given job's ring
-		 * or all rings (in the case @job is NULL)
-		 * after above loonggpu_reset accomplished
-		 */
-#if 0
-		/* XXX
-		 * LOONGGPU: Oops!! We Can't Find A nice method to Rework This Hanged Job
-		 * So We Ignore this*/
-		if ((!job || job->base.sched == &ring->sched) && !r)
-			drm_sched_job_recovery(&ring->sched);
-#endif
-		lg_ring_sched_thread_unpark(ring);
+		if (ring && lg_ring_sched_thread_avai(ring))
+			r = loonggpu_sched_resume_new_epoch(ring);
 	}
 
-	lg_ttm_bo_unlock_delayed_workqueue(adev, resched);
-
+	/*
+	 * One line that says what the attempt actually established, so a log
+	 * reader never has to infer "the reset succeeded" into "every engine
+	 * stopped".
+	 */
 	if (r) {
 		/* bad news, how to tell it to userspace ? */
-		dev_info(adev->dev, "GPU reset(%d) failed\n", atomic_read(&adev->gpu_reset_counter));
+		adev->accel_working = false;
+		dev_info(adev->dev,
+			 "GPU reset(%d) failed (proof: path=%d acked=0x%x stopped=0x%x unproven=0x%x)\n",
+			 atomic_read(&adev->gpu_reset_counter),
+			 (int)adev->reset_proof.path,
+			 adev->reset_proof.acked_mask,
+			 adev->reset_proof.stopped_mask,
+			 adev->reset_proof.unproven_mask);
 	} else {
-		dev_info(adev->dev, "GPU reset(%d) succeeded!\n", atomic_read(&adev->gpu_reset_counter));
+		dev_info(adev->dev,
+			 "GPU reset(%d) succeeded! (proof: path=%d acked=0x%x stopped=0x%x unproven=0x%x)\n",
+			 atomic_read(&adev->gpu_reset_counter),
+			 (int)adev->reset_proof.path,
+			 adev->reset_proof.acked_mask,
+			 adev->reset_proof.stopped_mask,
+			 adev->reset_proof.unproven_mask);
 	}
 
-	/*unlock kcd */
-	loonggpu_lgkcd_post_reset(adev);
-	adev->in_gpu_reset = 0;
-
-	if (!r)
+	if (!r) {
 		adev->accel_working = true;
+		/* Everything the recovery ran after the reset, the known-good IB
+		 * test included, passed.  This summarises r; it is not separate
+		 * evidence, and the field is named accordingly. */
+		adev->reset_proof.control_ok = true;
+	}
 
+unlock_reset:
+	if (!r)
+		loonggpu_admission_open(adev);
+	else {
+		/*
+		 * Record the terminal reason rather than inferring it from a
+		 * message.  A reset that was acknowledged but still ended here
+		 * lost the device later: the known-good test, a resume phase or
+		 * the scheduler restart.  One that was never acknowledged failed
+		 * in the reset itself, and an unproven domain was latched where it
+		 * was found.
+		 */
+		if (adev->offline_reason == LOONGGPU_OFFLINE_NONE)
+			adev->offline_reason = adev->reset_proof.acked_mask ?
+				LOONGGPU_OFFLINE_CONTROL_FAILED :
+				LOONGGPU_OFFLINE_RESET_FAILED;
+		loonggpu_admission_close(adev, LOONGGPU_ADMISSION_OFFLINE);
+	}
+	adev->in_gpu_reset = 0;
 	mutex_unlock(&adev->lock_reset);
 	return r;
 }
