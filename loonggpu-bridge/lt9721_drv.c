@@ -242,8 +242,8 @@ int bridge_phy_lt9721_init(struct loonggpu_dc_bridge *res)
 	lt9721_phy->is_ext_encoder = true;
 
 	lt9721_dev = kmalloc(sizeof(struct lt9721_device), GFP_KERNEL);
-	if (IS_ERR(lt9721_dev))
-		return PTR_ERR(lt9721_dev);
+	if (!lt9721_dev)
+		return -ENOMEM;
 
 	lt9721_phy->priv = lt9721_dev;
 

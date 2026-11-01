@@ -70,11 +70,10 @@ int loonggpu_driver_load_kms(struct drm_device *dev, unsigned long flags)
 	    ((flags & LOONGGPU_IS_APU) == 0))
 		flags |= LOONGGPU_IS_PX;
 
-	/* loonggpu_device_init should report only fatal error
-	 * like memory allocation failure or iomapping failure,
-	 * or memory manager initialization failure, it must
-	 * properly initialize the GPU MC controller and permit
-	 * VRAM allocation
+	/*
+	 * loonggpu_device_init() reports only fatal errors - allocation,
+	 * iomapping or memory-manager initialisation failure - and on success
+	 * has initialised the GPU MC controller and enabled VRAM allocation.
 	 */
 	r = loonggpu_device_init(adev, dev, pdev, flags);
 	if (r) {
@@ -190,6 +189,81 @@ static unsigned int loonggpu_ring_max_ibs(struct loonggpu_device *adev, enum loo
 }
 
 /*
+ * Userspace register reads.
+ *
+ * Three inputs from the ioctl reach the allocator and the register path, and
+ * none of them is trusted:
+ *
+ *  - count sizes a kernel allocation and a loop, so it is bounded by
+ *    LOONGGPU_INFO_MMR_MAX_READS, this driver's query budget and not a
+ *    hardware constant;
+ *  - dword_offset is added to the loop index, so it is checked for wrap before
+ *    anything is allocated;
+ *  - instance selects an engine, but loonggpu_asic_read_register() ignores
+ *    (se, sh) and answers every selector the same way.  Only the broadcast
+ *    encoding is therefore a supported instance: a specific engine index would
+ *    return whatever that function read and present it as that engine's value.
+ *
+ * Every rejection below happens before the allocation and before the first
+ * register is touched.
+ */
+#define LOONGGPU_INFO_MMR_MAX_READS	128
+
+static int loonggpu_kms_read_mmr_regs(struct loonggpu_device *adev,
+				      const struct drm_loonggpu_info *info,
+				      void __user *out, uint32_t size)
+{
+	const uint32_t selector = LOONGGPU_INFO_MMR_SE_INDEX_MASK |
+				  (LOONGGPU_INFO_MMR_SH_INDEX_MASK <<
+				   LOONGGPU_INFO_MMR_SH_INDEX_SHIFT);
+	const uint32_t instance = info->read_mmr_reg.instance;
+	const uint32_t count = info->read_mmr_reg.count;
+	size_t alloc_size, copy_size;
+	uint32_t *regs;
+	unsigned int i;
+	int r = 0;
+
+	/* The UAPI defines no flags yet, so a set flag is a request this
+	 * driver cannot honour. */
+	if (info->read_mmr_reg.flags)
+		return -EINVAL;
+	if (!count || count > LOONGGPU_INFO_MMR_MAX_READS)
+		return -EINVAL;
+	if (info->read_mmr_reg.dword_offset > UINT_MAX - (count - 1))
+		return -EINVAL;
+	if (instance & ~selector)
+		return -EINVAL;
+	if (instance != selector)
+		return -EINVAL;
+
+	alloc_size = (size_t)count * sizeof(*regs);
+	regs = kmalloc_array(count, sizeof(*regs), GFP_KERNEL);
+	if (!regs)
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		uint32_t reg_offset = info->read_mmr_reg.dword_offset + i;
+
+		if (loonggpu_asic_read_register(adev, 0xffffffff, 0xffffffff,
+						reg_offset, &regs[i])) {
+			DRM_DEBUG_KMS("unallowed offset %#x\n", reg_offset);
+			r = -EFAULT;
+			break;
+		}
+	}
+
+	if (!r) {
+		copy_size = min((size_t)size, alloc_size);
+		if (copy_to_user(out, regs, copy_size))
+			r = -EFAULT;
+	}
+
+	kfree(regs);
+
+	return r;
+}
+
+/*
  * Userspace get information ioctl
  */
 /**
@@ -257,6 +331,30 @@ static int loonggpu_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 			ib_start_alignment = 32;
 			ib_size_alignment = 8;
 			break;
+		case LOONGGPU_HW_IP_COMPUTE:
+			/*
+			 * CPIPE compute is a user-queue engine, not a
+			 * kernel-managed ring: the rings reported here are the
+			 * queue slots sealed for the DRM frontend.  The MQD
+			 * packet carrying the queue is byte-aligned and the
+			 * AQL packet is 64 bytes, so that is the IB granularity
+			 * userspace sees when it sizes its queue BO from this
+			 * query.  The version comes from the GFX block: there
+			 * is no separately probed compute IP block.
+			 */
+			type = LOONGGPU_IP_BLOCK_TYPE_GFX;
+			if (adev->kcd.dev &&
+			    (adev->family_type == CHIP_LG200 ||
+			     adev->family_type == CHIP_LG210)) {
+				unsigned long q;
+
+				for_each_set_bit(q, adev->gfx.mec.cpipe.drm_queue_bitmap,
+						 LOONGGPU_MAX_COMPUTE_QUEUES)
+					ring_mask |= BIT(q);
+			}
+			ib_start_alignment = 64;
+			ib_size_alignment = 64;
+			break;
 		case LOONGGPU_HW_IP_BPIPE:
 			type = LOONGGPU_IP_BLOCK_TYPE_BPIPE;
 			ring_mask |= adev->bpipe.ring.ready;
@@ -309,6 +407,30 @@ static int loonggpu_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 		case LOONGGPU_HW_IP_GFX:
 			type = LOONGGPU_IP_BLOCK_TYPE_GFX;
 			break;
+		case LOONGGPU_HW_IP_COMPUTE:
+			/*
+			 * One compute IP instance exists whenever the CPIPE
+			 * partition was sealed successfully, however many
+			 * queues are free; the graphics path reports its IP the
+			 * same way, once the block is valid.
+			 *
+			 * Being sealed is not the same as being usable:
+			 * loonggpu_cpipe_enter_shared() refuses once the state
+			 * has left KCD_ONLY/SHARED (LOONGGPU_CPIPE_FAILED after
+			 * a failed recovery), and queue creation returns
+			 * -EBUSY while the resources are quarantined.
+			 * Reporting the IP in either state would advertise a
+			 * compute queue family whose every queue creation
+			 * fails, so both are part of the answer.
+			 */
+			count = (adev->kcd.dev &&
+				 (adev->family_type == CHIP_LG200 ||
+				  adev->family_type == CHIP_LG210) &&
+				 loonggpu_cpipe_topology_valid(adev) &&
+				 loonggpu_cpipe_drm_ready(adev) &&
+				 !loonggpu_cpipe_resources_quarantined(adev)) ? 1 : 0;
+			return copy_to_user(out, &count,
+					    min(size, 4u)) ? -EFAULT : 0;
 		case LOONGGPU_HW_IP_BPIPE:
 			type = LOONGGPU_IP_BLOCK_TYPE_BPIPE;
 			break;
@@ -340,7 +462,7 @@ static int loonggpu_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 		struct drm_loonggpu_info_firmware fw_info;
 		int ret;
 
-		/* We only support one instance of each IP block right now. */
+		/* One instance of each IP block is supported. */
 		if (info->query_fw.ip_instance != 0)
 			return -EINVAL;
 
@@ -420,41 +542,8 @@ static int loonggpu_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 				    min((size_t)size, sizeof(mem)))
 				    ? -EFAULT : 0;
 	}
-	case LOONGGPU_INFO_READ_MMR_REG: {
-		unsigned n, alloc_size;
-		uint32_t *regs;
-		unsigned se_num = (info->read_mmr_reg.instance >>
-				   LOONGGPU_INFO_MMR_SE_INDEX_SHIFT) &
-				  LOONGGPU_INFO_MMR_SE_INDEX_MASK;
-		unsigned sh_num = (info->read_mmr_reg.instance >>
-				   LOONGGPU_INFO_MMR_SH_INDEX_SHIFT) &
-				  LOONGGPU_INFO_MMR_SH_INDEX_MASK;
-
-		/* set full masks if the userspace set all bits
-		 * in the bitfields */
-		if (se_num == LOONGGPU_INFO_MMR_SE_INDEX_MASK)
-			se_num = 0xffffffff;
-		if (sh_num == LOONGGPU_INFO_MMR_SH_INDEX_MASK)
-			sh_num = 0xffffffff;
-
-		regs = kmalloc_array(info->read_mmr_reg.count, sizeof(*regs), GFP_KERNEL);
-		if (!regs)
-			return -ENOMEM;
-		alloc_size = info->read_mmr_reg.count * sizeof(*regs);
-
-		for (i = 0; i < info->read_mmr_reg.count; i++)
-			if (loonggpu_asic_read_register(adev, se_num, sh_num,
-						      info->read_mmr_reg.dword_offset + i,
-						      &regs[i])) {
-				DRM_DEBUG_KMS("unallowed offset %#x\n",
-					      info->read_mmr_reg.dword_offset + i);
-				kfree(regs);
-				return -EFAULT;
-			}
-		n = copy_to_user(out, regs, min(size, alloc_size));
-		kfree(regs);
-		return n ? -EFAULT : 0;
-	}
+	case LOONGGPU_INFO_READ_MMR_REG:
+		return loonggpu_kms_read_mmr_regs(adev, info, out, size);
 	case LOONGGPU_INFO_DEV_INFO: {
 		struct drm_loonggpu_info_device dev_info = {};
 		uint64_t vm_size;
@@ -479,6 +568,14 @@ static int loonggpu_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 		if (adev->flags & LOONGGPU_IS_APU)
 			dev_info.ids_flags |= LOONGGPU_IDS_FLAGS_FUSION;
 
+		/*
+		 * Not loonggpu_va_floor(): the userspace range manager takes
+		 * its base from here and treats a zero hint as "put it
+		 * anywhere", so a base of 0 puts the first ordinary allocation
+		 * at VA 0, where the winsys' own below-base check refuses it
+		 * and the desktop never comes up.  Mapping at VA 0 is done from
+		 * the kernel instead; the GEM_VA floor stays a separate knob.
+		 */
 		vm_size = adev->vm_manager.max_pfn * LOONGGPU_GPU_PAGE_SIZE;
 		vm_size -= LOONGGPU_VA_RESERVED_SIZE;
 
@@ -599,6 +696,7 @@ static int loonggpu_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 
 		for (i = 0; i < LOONGGPU_HW_IP_NUM; ++i)
 			max_ibs[i] = loonggpu_ring_max_ibs(adev, i);
+		max_ibs[LOONGGPU_HW_IP_COMPUTE] = 0;
 
 		return copy_to_user(out, max_ibs,
 				    min((size_t)size, sizeof(max_ibs))) ? -EFAULT : 0;
@@ -613,7 +711,8 @@ static int loonggpu_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
 /*
- * Outdated mess for old drm with Xorg being in charge (void function now).
+ * Kernels before 6.12 have no core lastclose: the driver runs the fbdev helper
+ * and the delayed vga_switcheroo switch itself, from a void callback.
  */
 /**
  * loonggpu_driver_lastclose_kms - drm callback for last close
@@ -638,11 +737,85 @@ void loonggpu_driver_lastclose_kms(struct drm_device *dev)
  * On device open, init vm on cayman+ (all asics).
  * Returns 0 on success, error on failure.
  */
+static atomic64_t loonggpu_owner_cookie = ATOMIC64_INIT(2);
+
+static void loonggpu_fpriv_release_work(struct work_struct *work)
+{
+	struct loonggpu_fpriv *fpriv =
+		container_of(work, struct loonggpu_fpriv, release_work);
+	struct loonggpu_device *adev = fpriv->adev;
+	struct drm_device *dev = adev->ddev;
+	struct loonggpu_bo *pd;
+	unsigned int pasid;
+
+	pm_runtime_get_sync(dev->dev);
+	/*
+	 * No async job or retained published bundle can still name this VM, and
+	 * a teardown-generated page-table job must not resurrect a zero kref.
+	 */
+	fpriv->vm.fpriv = NULL;
+	/*
+	 * Removing a mapping from a VM belongs under the reservation of the
+	 * VM's root BO, which is what serialises page-table updates, and
+	 * loonggpu_vm_bo_rmv() warns when it is not held.  The file is gone
+	 * here and no submission can name this VM, so the reservation is taken
+	 * only to keep that invariant honest, not to order against anything.
+	 */
+	if (fpriv->prt_va) {
+		struct loonggpu_bo *va_root = fpriv->vm.root.base.bo;
+		int rr = va_root ? loonggpu_bo_reserve(va_root, true) : -EINVAL;
+
+		if (rr)
+			dev_warn(adev->dev,
+				 "PRT VA: page directory reservation failed (%d)\n",
+				 rr);
+		loonggpu_vm_bo_rmv(adev, fpriv->prt_va);
+		if (!rr)
+			loonggpu_bo_unreserve(va_root);
+	}
+	pasid = fpriv->vm.pasid;
+	pd = loonggpu_bo_ref(fpriv->vm.root.base.bo);
+	loonggpu_vm_fini(adev, &fpriv->vm);
+	if (pasid)
+		loonggpu_pasid_free_delayed(to_dma_resv(pd), pasid);
+	loonggpu_bo_unref(&pd);
+	kfree(fpriv);
+	pm_runtime_mark_last_busy(dev->dev);
+	pm_runtime_put_autosuspend(dev->dev);
+	drm_dev_put(dev);
+}
+
+static void loonggpu_fpriv_release(struct kref *ref)
+{
+	struct loonggpu_fpriv *fpriv =
+		container_of(ref, struct loonggpu_fpriv, lifetime);
+	schedule_work(&fpriv->release_work);
+}
+
+void loonggpu_fpriv_get(struct loonggpu_fpriv *fpriv)
+{
+	kref_get(&fpriv->lifetime);
+}
+
+void loonggpu_fpriv_put(struct loonggpu_fpriv *fpriv)
+{
+	kref_put(&fpriv->lifetime, loonggpu_fpriv_release);
+}
+
 int loonggpu_driver_open_kms(struct drm_device *dev, struct drm_file *file_priv)
 {
 	struct loonggpu_device *adev = dev->dev_private;
 	struct loonggpu_fpriv *fpriv;
 	int r, pasid;
+
+	/*
+	 * A failed reset leaves the device wedged and its VRAM contents lost,
+	 * and the VM manager state loonggpu_vm_init() walks goes with them.
+	 * Refuse new contexts with a clean error, matching the CS and display
+	 * guards.
+	 */
+	if (!adev->accel_working)
+		return -ENODEV;
 
 	/* Ensure IB tests are run on ring */
 	flush_delayed_work(&adev->late_init_work);
@@ -650,8 +823,10 @@ int loonggpu_driver_open_kms(struct drm_device *dev, struct drm_file *file_priv)
 	file_priv->driver_priv = NULL;
 
 	r = pm_runtime_get_sync(dev->dev);
-	if (r < 0)
+	if (r < 0) {
+		pm_runtime_put_autosuspend(dev->dev);
 		return r;
+	}
 
 	fpriv = kzalloc(sizeof(*fpriv), GFP_KERNEL);
 	if (unlikely(!fpriv)) {
@@ -678,7 +853,15 @@ int loonggpu_driver_open_kms(struct drm_device *dev, struct drm_file *file_priv)
 	idr_init(&fpriv->bo_list_handles);
 
 	loonggpu_ctx_mgr_init(&fpriv->ctx_mgr);
+	loonggpu_drm_userq_early_init(fpriv);
 
+	kref_init(&fpriv->lifetime);
+	INIT_WORK(&fpriv->release_work, loonggpu_fpriv_release_work);
+	fpriv->adev = adev;
+	fpriv->owner_cookie = (void *)(unsigned long)
+		atomic64_inc_return(&loonggpu_owner_cookie);
+	fpriv->vm.fpriv = fpriv;
+	drm_dev_get(dev); /* async VM lifetime may outlive struct drm_file */
 	file_priv->driver_priv = fpriv;
 	goto out_suspend;
 
@@ -712,9 +895,6 @@ void loonggpu_driver_postclose_kms(struct drm_device *dev,
 	struct loonggpu_device *adev = dev->dev_private;
 	struct loonggpu_fpriv *fpriv = file_priv->driver_priv;
 	struct loonggpu_bo_list *list;
-	struct loonggpu_bo *pd;
-	lg_dma_resv_t *resv;
-	unsigned int pasid;
 	int handle;
 
 	if (!fpriv)
@@ -722,19 +902,34 @@ void loonggpu_driver_postclose_kms(struct drm_device *dev,
 
 	pm_runtime_get_sync(dev->dev);
 
-	loonggpu_vm_bo_rmv(adev, fpriv->prt_va);
-
-	pasid = fpriv->vm.pasid;
-	pd = loonggpu_bo_ref(fpriv->vm.root.base.bo);
-
-	loonggpu_vm_fini(adev, &fpriv->vm);
-	loonggpu_ctx_mgr_fini(&fpriv->ctx_mgr);
-
-	if (pasid) {
-		resv = to_dma_resv(pd);
-		loonggpu_pasid_free_delayed(resv, pasid);
+	/*
+	 * Retract CPIPE user queues while the VM's PASID is still valid: the
+	 * firmware is told to drop queues by PASID, so this must precede the
+	 * VM teardown below.
+	 */
+	if (loonggpu_drm_userq_fini(adev, file_priv, fpriv)) {
+		/* The unmap fence did not complete.  Keep the file VM and its
+		 * pinned queue BO alive until reset or power-off; the CPIPE is
+		 * already quarantined by userq_fini(). */
+		DRM_ERROR("retaining DRM VM after compute queue unmap failure\n");
+		loonggpu_cpipe_retire_resource(adev, fpriv->vm.pasid,
+					       LOONGGPU_RETIRE_USERQ_UNMAP_FAILED);
+		file_priv->driver_priv = NULL;
+		pm_runtime_mark_last_busy(dev->dev);
+		pm_runtime_put_autosuspend(dev->dev);
+		return;
 	}
-	loonggpu_bo_unref(&pd);
+	/* The VM can only be closed after firmware no longer owns any queue
+	 * address in it.  Closing it first would remove the PASID lookup and
+	 * page-table mappings while an UNMAP_QUEUE was still pending. */
+	loonggpu_vm_close(adev, &fpriv->vm);
+
+	/*
+	 * Public contexts stop accepting jobs.  Their result completion may
+	 * free scheduler jobs before DMA stops; the resource bundles retain
+	 * fpriv and the VM.
+	 */
+	loonggpu_ctx_mgr_fini(&fpriv->ctx_mgr);
 
 	idr_for_each_entry(&fpriv->bo_list_handles, list, handle)
 		loonggpu_bo_list_put(list);
@@ -742,7 +937,7 @@ void loonggpu_driver_postclose_kms(struct drm_device *dev,
 	idr_destroy(&fpriv->bo_list_handles);
 	mutex_destroy(&fpriv->bo_list_lock);
 
-	kfree(fpriv);
+	loonggpu_fpriv_put(fpriv); /* final teardown runs after async owners */
 	file_priv->driver_priv = NULL;
 
 	pm_runtime_mark_last_busy(dev->dev);
@@ -775,14 +970,14 @@ u32 loonggpu_get_vblank_counter_kms(struct drm_device *dev, unsigned int pipe)
 	/* The hw increments its frame counter at start of vsync, not at start
 	 * of vblank, as is required by DRM core vblank counter handling.
 	 * Cook the hw count here to make it appear to the caller as if it
-	 * incremented at start of vblank. We measure distance to start of
-	 * vblank in vpos. vpos therefore will be >= 0 between start of vblank
-	 * and start of vsync, so vpos >= 0 means to bump the hw frame counter
-	 * result by 1 to give the proper appearance to caller.
+	 * incremented at start of vblank.  vpos holds the distance to the
+	 * start of vblank, so vpos >= 0 between start of vblank and start of
+	 * vsync means the hw frame counter result is bumped by one, which is
+	 * the appearance the caller needs.
 	 */
 	if (adev->mode_info.crtcs[pipe]) {
 		/* Repeat readout if needed to provide stable result if
-		 * we cross start of vsync during the queries.
+		 * the queries cross start of vsync.
 		 */
 		do {
 			count = loonggpu_display_vblank_get_counter(adev, pipe);
@@ -803,9 +998,10 @@ u32 loonggpu_get_vblank_counter_kms(struct drm_device *dev, unsigned int pipe)
 			DRM_DEBUG_VBL("crtc %d: dist from vblank start %d\n",
 				      pipe, vpos);
 
-			/* Bump counter if we are at >= leading edge of vblank,
-			 * but before vsync where vpos would turn negative and
-			 * the hw counter really increments.
+			/* Bump counter if the scanout is at or past the
+			 * leading edge of vblank, but before vsync where vpos
+			 * would turn negative and the hw counter really
+			 * increments.
 			 */
 			if (vpos >= 0)
 				count++;
@@ -822,6 +1018,7 @@ u32 loonggpu_get_vblank_counter_kms(struct drm_device *dev, unsigned int pipe)
 const struct drm_ioctl_desc loonggpu_ioctls_kms[] = {
 	DRM_IOCTL_DEF_DRV(LOONGGPU_GEM_CREATE, loonggpu_gem_create_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_CTX, loonggpu_ctx_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(LOONGGPU_CTX_STATE3, loonggpu_ctx_state3_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_VM, loonggpu_vm_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_SCHED, loonggpu_sched_ioctl, DRM_MASTER),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_BO_LIST, loonggpu_bo_list_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
@@ -832,21 +1029,26 @@ const struct drm_ioctl_desc loonggpu_ioctls_kms[] = {
 	DRM_IOCTL_DEF_DRV(LOONGGPU_CS, loonggpu_cs_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_INFO, loonggpu_info_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_WAIT_CS, loonggpu_cs_wait_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+	/* Retirement query: non-blocking, and the only fact that authorises
+	 * reusing the memory a submission named. */
+	DRM_IOCTL_DEF_DRV(LOONGGPU_FENCE_STATUS, loonggpu_fence_status_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_WAIT_FENCES, loonggpu_cs_wait_fences_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_GEM_METADATA, loonggpu_gem_metadata_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_GEM_VA, loonggpu_gem_va_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_GEM_OP, loonggpu_gem_op_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_GEM_USERPTR, loonggpu_gem_userptr_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(LOONGGPU_HWSEMA_OP, loonggpu_hw_sema_op_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+	/* CPIPE user-mode compute queues (LG200/LG210). */
+	DRM_IOCTL_DEF_DRV(LOONGGPU_USERQ, loonggpu_drm_userq_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 
-	/* 9a dc test */
-	DRM_IOCTL_DEF_DRV(LOONGGPU_LAYER_DISPLAY, layer_display_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(LOONGGPU_LAYER_ZOOM, layer_zoom_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(LOONGGPU_LAYER_TILE, layer_tile_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(LOONGGPU_LAYER_ROTATE, layer_rotate_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(LOONGGPU_VIDEO_GAMMA, video_gamma_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(LOONGGPU_GET_META, dc_get_meta_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(LOONGGPU_SET_META, dc_set_meta_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+	/* DC layer ioctls */
+	DRM_IOCTL_DEF_DRV(LOONGGPU_LAYER_DISPLAY, layer_display_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(LOONGGPU_LAYER_ZOOM, layer_zoom_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(LOONGGPU_LAYER_TILE, layer_tile_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(LOONGGPU_LAYER_ROTATE, layer_rotate_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(LOONGGPU_VIDEO_GAMMA, video_gamma_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(LOONGGPU_GET_META, dc_get_meta_ioctl, DRM_MASTER),
+	DRM_IOCTL_DEF_DRV(LOONGGPU_SET_META, dc_set_meta_ioctl, DRM_MASTER),
 };
 const int loonggpu_max_kms_ioctl = ARRAY_SIZE(loonggpu_ioctls_kms);
 

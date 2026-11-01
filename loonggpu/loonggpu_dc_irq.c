@@ -50,7 +50,15 @@ static void dc_handle_hpd_irq(void *param)
 	if (adev->dc->cached_state)
 		return;
 
+	/* connector->index is a physical link index and dc_links_init() can
+	 * leave a slot NULL, so bound it and check the entry. */
+	if (connector->index >= adev->dc->links) {
+		DRM_ERROR("hpd for unknown connector index %d\n", connector->index);
+		return;
+	}
 	dc_crtc = adev->dc->link_info[connector->index].crtc;
+	if (!dc_crtc)
+		return;
 	mutex_lock(&aconnector->hpd_lock);
 
 	if (dc_interface_status_changed(connector, dc_crtc)) {
@@ -71,7 +79,16 @@ static void dc_handle_i2c_irq(void *param)
 	struct loonggpu_connector *aconnector = (struct loonggpu_connector *)param;
 	struct drm_connector *connector = &aconnector->base;
 	struct loonggpu_device *adev = connector->dev->dev_private;
-	struct loonggpu_dc_i2c *i2c = adev->i2c[connector->index];
+	struct loonggpu_dc_i2c *i2c;
+
+	/* A connector index is a physical link index, and the i2c table is
+	 * smaller than the link count. */
+	if (connector->index >= ARRAY_SIZE(adev->i2c))
+		return;
+
+	i2c = adev->i2c[connector->index];
+	if (!i2c)
+		return;
 
 	loonggpu_dc_i2c_irq(i2c);
 }
@@ -136,12 +153,14 @@ void dc_handle_vsync_irq(void *interrupt_params)
 
 static bool dc_i2c_int_enable(struct loonggpu_dc_crtc *crtc, bool enable)
 {
-	struct loonggpu_device *adev = crtc->dc->adev;
+	struct loonggpu_device *adev;
 	u32 link;
 	u32 value;
 
 	if (IS_ERR_OR_NULL(crtc))
 		return false;
+
+	adev = crtc->dc->adev;
 
 	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
@@ -257,10 +276,12 @@ static bool dc_crtc_vblank_enable(struct loonggpu_dc_crtc *crtc, bool enable)
 {
 	u32 link;
 	u32 value;
-	struct loonggpu_device *adev = crtc->dc->adev;
+	struct loonggpu_device *adev;
 
 	if (IS_ERR_OR_NULL(crtc))
 		return false;
+
+	adev = crtc->dc->adev;
 
 	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
@@ -480,7 +501,7 @@ static struct list_head *remove_irq_handler(struct loonggpu_device *adev,
 		handler = list_entry(entry, struct dc_irq_handler_data, list);
 
 		if (ih == handler) {
-			/* Found our handler. Remove it from the list. */
+			/* the handler to remove is on this list */
 			list_del(&handler->list);
 			handler_removed = true;
 			break;
@@ -569,7 +590,9 @@ static void dc_irq_immediate_work(struct loonggpu_device *adev,
 
 static enum dc_irq_source dc_interrupt_to_irq_source(u32 src_id)
 {
-	enum dc_irq_source dc_irq_source;
+	/* The default case below must not return an uninitialised value: the
+	 * result indexes irq_handler_list_{low,high}_tab[]. */
+	enum dc_irq_source dc_irq_source = DC_IRQ_SOURCE_INVALID;
 
 	switch (src_id) {
 	case DC_INT_ID_VSYNC1:
@@ -612,10 +635,12 @@ bool dc_hpd_ack(struct loonggpu_dc_crtc *crtc)
 	u32 link;
 	u32 value;
 	u32 vga_reg;
-	struct loonggpu_device *adev = crtc->dc->adev;
+	struct loonggpu_device *adev;
 
 	if (IS_ERR_OR_NULL(crtc))
 		return false;
+
+	adev = crtc->dc->adev;
 
 	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
@@ -662,10 +687,12 @@ bool ls7a1000_dc_hpd_ack(struct loonggpu_dc_crtc *crtc)
 	u32 link;
 	u32 value;
 	u32 vga_reg;
-	struct loonggpu_device *adev = crtc->dc->adev;
+	struct loonggpu_device *adev;
 
 	if (IS_ERR_OR_NULL(crtc))
 		return false;
+
+	adev = crtc->dc->adev;
 
 	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
@@ -717,10 +744,12 @@ bool dc_i2c_ack(struct loonggpu_dc_crtc *crtc)
 {
 	u32 link;
 	u32 value;
-	struct loonggpu_device *adev = crtc->dc->adev;
+	struct loonggpu_device *adev;
 
 	if (IS_ERR_OR_NULL(crtc))
 		return false;
+
+	adev = crtc->dc->adev;
 
 	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
@@ -746,10 +775,12 @@ bool ls7a1000_dc_i2c_ack(struct loonggpu_dc_crtc *crtc)
 {
 	u32 link;
 	u32 value;
-	struct loonggpu_device *adev = crtc->dc->adev;
+	struct loonggpu_device *adev;
 
 	if (IS_ERR_OR_NULL(crtc))
 		return false;
+
+	adev = crtc->dc->adev;
 
 	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
@@ -775,10 +806,12 @@ bool dc_crtc_vblank_ack(struct loonggpu_dc_crtc *crtc)
 {
 	u32 link;
 	u32 value;
-	struct loonggpu_device *adev = crtc->dc->adev;
+	struct loonggpu_device *adev;
 
 	if (IS_ERR_OR_NULL(crtc))
 		return false;
+
+	adev = crtc->dc->adev;
 
 	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
@@ -804,10 +837,12 @@ bool ls7a1000_dc_crtc_vblank_ack(struct loonggpu_dc_crtc *crtc)
 {
 	u32 link;
 	u32 value;
-	struct loonggpu_device *adev = crtc->dc->adev;
+	struct loonggpu_device *adev;
 
 	if (IS_ERR_OR_NULL(crtc))
 		return false;
+
+	adev = crtc->dc->adev;
 
 	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
@@ -838,19 +873,19 @@ static bool dc_submit_interrupt_ack(struct loonggpu_dc *dc, enum dc_irq_source s
 
 	switch (src) {
 	case DC_IRQ_SOURCE_VSYNC0:
-		if (dc->link_info)
+		if (dc->link_info_count > 0)
 			ret = dc->hw_ops->dc_crtc_vblank_ack(dc->link_info[0].crtc);
 		break;
 	case DC_IRQ_SOURCE_VSYNC1:
-		if (dc->link_info)
+		if (dc->link_info_count > 1)
 			ret = dc->hw_ops->dc_crtc_vblank_ack(dc->link_info[1].crtc);
 		break;
 	case DC_IRQ_SOURCE_I2C0:
-		if (dc->link_info)
+		if (dc->link_info_count > 0)
 			ret = dc->hw_ops->dc_i2c_ack(dc->link_info[0].crtc);
 		break;
 	case DC_IRQ_SOURCE_I2C1:
-		if (dc->link_info)
+		if (dc->link_info_count > 1)
 			ret = dc->hw_ops->dc_i2c_ack(dc->link_info[1].crtc);
 		break;
 	case DC_IRQ_SOURCE_HPD_HDMI0:
@@ -859,7 +894,7 @@ static bool dc_submit_interrupt_ack(struct loonggpu_dc *dc, enum dc_irq_source s
 			ret = dc->hw_ops->dc_hpd_ack(dc->link_info[0].crtc);
 		break;
 	case DC_IRQ_SOURCE_HPD_VGA:
-		if (dc->link_info)
+		if (dc->link_info_count > 1)
 			ret = dc->hw_ops->dc_hpd_ack(dc->link_info[1].crtc);
 		break;
 	case DC_IRQ_SOURCE_HPD_EDP:
@@ -881,6 +916,11 @@ static int dc_irq_handler(struct loonggpu_device *adev,
 	enum dc_irq_source src =
 		dc_interrupt_to_irq_source(entry->src_id);
 
+	/* Every consumer below indexes the per-source tables, so reject an
+	 * unmapped hardware id before using it as an index. */
+	if (!DC_VALID_IRQ_SRC_NUM(src))
+		return 0;
+
 	dc_submit_interrupt_ack(adev->dc, src);
 
 	/* Call high irq work immediately */
@@ -901,19 +941,19 @@ static bool dc_interrupt_enable(struct loonggpu_dc *dc, enum dc_irq_source src, 
 
 	switch (src) {
 	case DC_IRQ_SOURCE_VSYNC0:
-		if (dc->link_info)
+		if (dc->link_info_count > 0)
 			ret = dc_crtc_vblank_enable(dc->link_info[0].crtc, enable);
 		break;
 	case DC_IRQ_SOURCE_VSYNC1:
-		if (dc->link_info)
+		if (dc->link_info_count > 1)
 			ret = dc_crtc_vblank_enable(dc->link_info[1].crtc, enable);
 		break;
 	case DC_IRQ_SOURCE_I2C0:
-		if (dc->link_info)
+		if (dc->link_info_count > 0)
 			ret = dc_i2c_int_enable(dc->link_info[0].crtc, enable);
 		break;
 	case DC_IRQ_SOURCE_I2C1:
-		if (dc->link_info)
+		if (dc->link_info_count > 1)
 			ret = dc_i2c_int_enable(dc->link_info[1].crtc, enable);
 		break;
 	case DC_IRQ_SOURCE_HPD_HDMI0:
@@ -1124,7 +1164,14 @@ static irqreturn_t loonggpu_dc_irq_handler(int irq, void *arg)
 {
 	struct loonggpu_device *adev = (struct loonggpu_device *)arg;
 	struct loonggpu_dc *dc = adev->dc;
-	struct loonggpu_iv_entry entry;
+	/*
+	 * The display core builds its own vector entry and fills in only
+	 * client_id and src_id before handing it to loonggpu_irq_dispatch()
+	 * and to the DP HPD handler.  The other fields are zeroed so that an
+	 * unattributed display interrupt reads as zero instead of as whatever
+	 * the interrupted context left on the stack.
+	 */
+	struct loonggpu_iv_entry entry = { 0 };
 	unsigned long base;
 	u32 int_reg;
 	u32 int_en;

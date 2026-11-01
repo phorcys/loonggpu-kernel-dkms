@@ -121,7 +121,7 @@ int internal_bridge_ls9a1000_register(struct loonggpu_dc_bridge *dc_bridge)
 			dc_bridge->adev->dc->link_info[index].connector;
 
 	ls9a1000_phy = kzalloc(sizeof(*ls9a1000_phy), GFP_KERNEL);
-	if (IS_ERR(ls9a1000_phy)) {
+	if (!ls9a1000_phy) {
 		DRM_ERROR("Failed to alloc loonggpu bridge phy!\n");
 		return -1;
 	}

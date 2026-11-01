@@ -366,8 +366,8 @@ int bridge_phy_ms7210_init(struct loonggpu_dc_bridge *dc_bridge)
 	ms7210_phy->is_ext_encoder = true;
 
 	ms7210_dev = kmalloc(sizeof(struct ms7210_device), GFP_KERNEL);
-	if (IS_ERR(ms7210_dev))
-		return PTR_ERR(ms7210_dev);
+	if (!ms7210_dev)
+		return -ENOMEM;
 
 	ms7210_phy->priv = ms7210_dev;
 

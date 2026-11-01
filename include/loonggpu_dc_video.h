@@ -96,7 +96,31 @@ enum hpd_irq_source {
 	HPD_IRQ_SOURCES_NUMBER
 };
 
+/*
+ * The display layer tables are dimensioned by the hardware: the register
+ * offsets (layinfo/laysize/laydu/laydv/samsize/picsize/laypoint/samoff/
+ * chnorder/cachebase/cachesize), the per-layer cache bookkeeping
+ * (struct layer_config) and the UAPI's layer_num all describe the same set of
+ * eight layers.  Every ioctl that takes a layer number from userspace
+ * validates it against this before indexing any of them, so a client cannot
+ * drive the register-offset tables out of bounds and turn a register write
+ * into a write to an attacker-influenced offset.
+ */
+struct loonggpu_bo;
+
+#define LOONGGPU_DC_MAX_LAYERS 8
+
 struct layer_config {
+	/*
+	 * The buffer the layer scans out from, and the one it scanned out from
+	 * before that.  layer_display_ioctl() takes a VRAM pin and a reference
+	 * on the buffer it programs; ownership of both moves here, and the
+	 * older generation is released once the registers point at the newer
+	 * one, so a buffer cannot be freed while a frame in flight may still be
+	 * reading it.
+	 */
+	struct loonggpu_bo *scanout_bo;
+	struct loonggpu_bo *retired_bo;
 	int cache_addr_start;
 	int cache_addr_end;
 	int cache_line_num;
@@ -136,6 +160,8 @@ int video_gamma_set(struct drm_crtc *crtc, u16 *red, u16 *green, u16 *blue);
 /* cursor */
 bool cursor_layer_set(struct loonggpu_dc_crtc *crtc, struct dc_cursor_info *cursor);
 bool cursor_layer_move(struct loonggpu_dc_crtc *crtc, struct dc_cursor_move *move);
+
+void loonggpu_dc_video_release_layers(struct loonggpu_device *adev);
 
 int video_gamma_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);
 int layer_display_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);

@@ -138,7 +138,7 @@ int internal_bridge_ls7a2000_register(struct loonggpu_dc_bridge *dc_bridge)
 			dc_bridge->adev->dc->link_info[index].connector;
 
 	ls7a2000_phy = kzalloc(sizeof(*ls7a2000_phy), GFP_KERNEL);
-	if (IS_ERR(ls7a2000_phy)) {
+	if (!ls7a2000_phy) {
 		DRM_ERROR("Failed to alloc loonggpu bridge phy!\n");
 		return -1;
 	}

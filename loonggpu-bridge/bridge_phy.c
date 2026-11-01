@@ -1003,10 +1003,8 @@ int bridge_phy_reg_dump(struct loonggpu_bridge_phy *phy, size_t start,
 	unsigned int i;
 
 	buf = kzalloc(count, GFP_KERNEL);
-	if (IS_ERR(buf)) {
-		ret = PTR_ERR(buf);
+	if (!buf)
 		return -ENOMEM;
-	}
 	ret = regmap_raw_read(phy->phy_regmap, start, buf, count);
 	for (i = 0; i < count; i++)
 		pr_info("[%lx]=%02x", start + i, buf[i]);

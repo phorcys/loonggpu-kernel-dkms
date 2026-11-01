@@ -153,6 +153,23 @@ struct loonggpu_dc {
 	struct list_head crtc_list;
 	struct list_head encoder_list;
 	struct loonggpu_link_info *link_info;
+	/*
+	 * Serialises the layer publish.  Every layer ioctl programs the same
+	 * registers and then swaps the layer's scanout BO, so two of them running
+	 * at once would interleave one request's register writes with the other's
+	 * state update.  Held across the register sequence and the publish, not
+	 * across the lookups.
+	 */
+	struct mutex layer_lock;
+	/*
+	 * How many entries link_info has.  dc_links_init() allocates as many as
+	 * the vbios reports, while the rest of the driver bounds its accesses
+	 * with DC_DVO_MAXLINK, a compile-time maximum; every access past the
+	 * allocation reads out of bounds and yields a garbage pointer that can
+	 * pass a NULL check.  This is the real bound.  "links" counts only the
+	 * links that constructed completely.
+	 */
+	int link_info_count;
 
 	struct drm_display_mode native_mode;
 	struct display_bo disp_bo[2];

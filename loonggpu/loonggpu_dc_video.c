@@ -231,8 +231,8 @@ u32 video_get_syncnt(struct loonggpu_device *adev, int link)
 int video_get_scanoutpos(struct loonggpu_device *adev, int crtc_num,
 				  u32 *vbl, u32 *position)
 {
-	position = 0;
-	vbl = 0;
+	*position = 0;
+	*vbl = 0;
 
 	return 0;
 }
@@ -451,7 +451,7 @@ bool primary_layer_config(struct loonggpu_dc_crtc *crtc, struct dc_primary_plane
 	}
 
 	/* rotate */ /* 旋转状态无法获取，暂时不使用图层旋转 */
-	layinfo_reg &= ~(3 << 20); // rotate 0
+	layinfo_reg &= ~(3 << 20); /* rotate 0 */
 
 	if (dc_crtc->dc_video.cfgok == 1) {
 		video_config_ok(adev, video_num, 0);
@@ -628,6 +628,9 @@ bool cursor_layer_set(struct loonggpu_dc_crtc *crtc, struct dc_cursor_info *curs
 		return false;
 
 	acrtc = adev->mode_info.crtcs[link];
+	if (!acrtc || link >= adev->dc->link_info_count ||
+	    !adev->dc->link_info[link].crtc)
+		return false;
 	width = cursor->x;
 	height = cursor->y;
 	enable = cursor->enable;
@@ -650,6 +653,7 @@ bool cursor_layer_set(struct loonggpu_dc_crtc *crtc, struct dc_cursor_info *curs
 		break;
 	default:
 		DRM_ERROR("Unsupported screen format!\n");
+		mutex_unlock(&acrtc->cursor_lock);
 		return false;
 	}
 	reg_val &= ~(1 << 5); /* 使用颜色数据自带透明度 */
@@ -680,9 +684,9 @@ bool cursor_layer_set(struct loonggpu_dc_crtc *crtc, struct dc_cursor_info *curs
 
 bool cursor_layer_move(struct loonggpu_dc_crtc *crtc, struct dc_cursor_move *move)
 {
-	struct loonggpu_device *adev = crtc->dc->adev;
-	u32 link = crtc->resource->base.link;
-	struct loonggpu_crtc *acrtc = adev->mode_info.crtcs[link];
+	struct loonggpu_device *adev;
+	struct loonggpu_crtc *acrtc;
+	u32 link;
 	int x, y;
 	int hot_x, hot_y;
 	int width, height;
@@ -691,10 +695,17 @@ bool cursor_layer_move(struct loonggpu_dc_crtc *crtc, struct dc_cursor_move *mov
 	u32 reg_val = 0;
 	int video_num;
 
-	if (IS_ERR_OR_NULL(move))
+	if (IS_ERR_OR_NULL(crtc) || IS_ERR_OR_NULL(move))
 		return false;
 
+	adev = crtc->dc->adev;
+	link = crtc->resource->base.link;
 	if (link >= DC_DVO_MAXLINK)
+		return false;
+
+	acrtc = adev->mode_info.crtcs[link];
+	if (!acrtc || link >= adev->dc->link_info_count ||
+	    !adev->dc->link_info[link].crtc)
 		return false;
 
 	mutex_lock(&acrtc->cursor_lock);
@@ -880,6 +891,9 @@ void ls9a1000_dc_device_init(struct loonggpu_device *adev)
 int video_gamma_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 {
 	struct loonggpu_device *adev = dev->dev_private;
+
+	if (!adev->accel_working)
+		return -EBUSY;
 	struct drm_loonggpu_video_gamma *gamma = data;
 	struct drm_crtc *crtc;
 	u32 ret = 0;
@@ -896,8 +910,11 @@ int video_gamma_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	}
 
 	link = crtc->index;
+	if (link >= adev->dc->link_info_count || !adev->dc->link_info[link].crtc)
+		return -ENODEV;
 	video_num = adev->dc->link_info[link].crtc->dc_video.video_num;
 
+	mutex_lock(&adev->dc->layer_lock);
 	video_config_ok(adev, video_num, 0);
 
 	reg_val = dc_readl(adev, gdc_reg->video_reg[video_num].cfginfo);
@@ -926,12 +943,84 @@ int video_gamma_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 
 	video_config_ok(adev, video_num, 1);
 
+	mutex_unlock(&adev->dc->layer_lock);
 	return ret;
+}
+
+/* Drop the pin and the reference a layer holds on the buffer it was scanning
+ * out from.  Mirrors dc_plane_helper_cleanup_fb(), which does the same for the
+ * DRM plane path; the reservation has to be taken before loonggpu_bo_unpin(). */
+static void dc_layer_bo_retire(struct loonggpu_bo *bo)
+{
+	if (!bo)
+		return;
+
+	if (loonggpu_bo_reserve(bo, false) == 0) {
+		loonggpu_bo_unpin(bo);
+		loonggpu_bo_unreserve(bo);
+	} else {
+		DRM_ERROR("failed to reserve layer BO before unpin\n");
+	}
+	loonggpu_bo_unref(&bo);
+}
+
+/* Release every layer buffer the ioctl path still owns.  Called from
+ * loonggpu_dc_fini() so a module unload does not leave VRAM pinned and
+ * references held on buffers whose display engine is already gone. */
+void loonggpu_dc_video_release_layers(struct loonggpu_device *adev)
+{
+	if (!adev || !adev->dc || !adev->dc->link_info)
+		return;
+
+	/*
+	 * link_info has dc->link_info_count entries, not DC_DVO_MAXLINK, so the
+	 * allocation is the bound: an entry past it holds a garbage pointer that
+	 * passes the NULL check below and is then dereferenced.
+	 */
+	for (int link = 0; link < adev->dc->link_info_count; ++link) {
+		struct loonggpu_dc_crtc *crtc = adev->dc->link_info[link].crtc;
+		if (!crtc)
+			continue;
+		struct loonggpu_dc_video *dc_video = &crtc->dc_video;
+		for (int layer = 0; layer < LOONGGPU_DC_MAX_LAYERS; ++layer) {
+			dc_layer_bo_retire(dc_video->layer_config[layer].retired_bo);
+			dc_video->layer_config[layer].retired_bo = NULL;
+			dc_layer_bo_retire(dc_video->layer_config[layer].scanout_bo);
+			dc_video->layer_config[layer].scanout_bo = NULL;
+		}
+	}
+}
+
+/* Sixteen-bit register fields: every width/height the layer ioctls accept is
+ * packed as a 16-bit pair, so a larger value would spill into the neighbouring
+ * field of the same register. */
+static bool dc_layer_dims_valid(u32 w, u32 h)
+{
+	return w <= 0xffff && h <= 0xffff;
+}
+
+/*
+ * The layer dimensions are also written into the layer-size register, so they
+ * decide how much memory the display engine reads.  dc_layer_dims_valid()
+ * bounds the 16-bit register field; what it cannot see is the framebuffer the
+ * layer is placed on.  A layer larger than its framebuffer makes the engine
+ * read past the BO pinned for it, which a master client could ask for on
+ * purpose, so the request is refused before any register is written and before
+ * the BO is pinned.
+ */
+static bool dc_layer_fits_fb(const struct drm_framebuffer *fb, u32 w, u32 h)
+{
+	if (!fb)
+		return false;
+	return w <= fb->width && h <= fb->height;
 }
 
 int layer_display_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 {
 	struct loonggpu_device *adev = dev->dev_private;
+
+	if (!adev->accel_working)
+		return -EBUSY;
 	struct drm_loonggpu_layer_display *layer_display = data;
 	struct drm_framebuffer *fb;
 	struct drm_crtc *crtc;
@@ -940,9 +1029,17 @@ int layer_display_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
 	struct loonggpu_bo *rbo;
 	u32 ret = 0;
 	u32 link;
-	u32 layer_num = 0;
+	u32 layer_num;
 	u32 reg_val;
 	int video_num;
+
+	/* layer_num indexes the per-layer register-offset tables and the cache
+	 * bookkeeping below, so it is validated before anything uses it. */
+	if (layer_display->layer_num >= LOONGGPU_DC_MAX_LAYERS ||
+	    !dc_layer_dims_valid(layer_display->l_width,
+				 layer_display->l_height))
+		return -EINVAL;
+	layer_num = layer_display->layer_num;
 
 	crtc = drm_crtc_find(dev, filp, layer_display->crtc_id);
 	if (!crtc) {
@@ -952,6 +1049,8 @@ int layer_display_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
 	DRM_INFO("[CRTC:%d:%s] index:%d\n", crtc->base.id, crtc->name, crtc->index);
 
 	link = crtc->index;
+	if (link >= adev->dc->link_info_count || !adev->dc->link_info[link].crtc)
+		return -ENODEV;
 	video_num = adev->dc->link_info[link].crtc->dc_video.video_num;
 	DRM_INFO("%s link:%d layer_num:%d\n", __func__, link, layer_display->layer_num);
 
@@ -961,19 +1060,39 @@ int layer_display_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
 		return -ENOENT;
 	}
 
+	if (!dc_layer_fits_fb(fb, layer_display->l_width, layer_display->l_height)) {
+		DRM_ERROR("%s: layer %ux%u does not fit framebuffer %ux%u\n",
+			  __func__, layer_display->l_width, layer_display->l_height,
+			  fb->width, fb->height);
+		drm_framebuffer_put(fb);
+		return -EINVAL;
+	}
+
 	afb = to_loonggpu_framebuffer(fb);
 	obj = fb->obj[0];
 	rbo = gem_to_loonggpu_bo(obj);
 	ret = loonggpu_bo_reserve(rbo, false);
-	if (unlikely(ret != 0))
+	if (unlikely(ret != 0)) {
+		/* drm_framebuffer_lookup() took a reference that has to be
+		 * dropped on every path, including the failures. */
+		drm_framebuffer_put(fb);
 		return ret;
+	}
 
 	ret = loonggpu_bo_pin(rbo, LOONGGPU_GEM_DOMAIN_VRAM);
 	if (unlikely(ret != 0)) {
 		loonggpu_bo_unreserve(rbo);
+		drm_framebuffer_put(fb);
 		return ret;
 	}
 
+	/*
+	 * From here on the request programs the layer and publishes its scanout
+	 * BO, so it holds the display lock: two layer requests at once would
+	 * interleave one request's registers with the other's state swap, and
+	 * the BO that gets retired would be whichever the race left behind.
+	 */
+	mutex_lock(&adev->dc->layer_lock);
 	afb->address = loonggpu_bo_gpu_offset(rbo);
 	DRM_INFO("%s fb_id:%d afb address:%#llX\n", __func__, layer_display->fb_id, afb->address);
 	DRM_INFO("%s l_width:%d l_height:%d\n", __func__, layer_display->l_width, layer_display->l_height);
@@ -1007,8 +1126,22 @@ int layer_display_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
 
 	video_config_ok(adev, video_num, 1);
 
+	/* The registers now point at this buffer, so the layer state takes over
+	 * the pin and the reference this call took, and the generation it moved
+	 * off - already replaced once - can be released.  The one-call grace is
+	 * what keeps the buffer a frame in flight may still be reading alive. */
+	struct loonggpu_dc_video *dc_video =
+		&adev->dc->link_info[link].crtc->dc_video;
+	struct loonggpu_bo *retire = dc_video->layer_config[layer_num].retired_bo;
+	dc_video->layer_config[layer_num].retired_bo =
+		dc_video->layer_config[layer_num].scanout_bo;
+	dc_video->layer_config[layer_num].scanout_bo = rbo;
+
+	mutex_unlock(&adev->dc->layer_lock);
+
 	loonggpu_bo_unreserve(rbo);
 	loonggpu_bo_ref(rbo);
+	dc_layer_bo_retire(retire);
 	drm_framebuffer_put(fb);
 
 	return ret;
@@ -1017,13 +1150,21 @@ int layer_display_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
 int video_zoom_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 {
 	struct loonggpu_device *adev = dev->dev_private;
+
+	if (!adev->accel_working)
+		return -EBUSY;
 	struct drm_loonggpu_video_zoom *video_zoom = data;
 	struct drm_crtc *crtc;
 	u32 ret = 0;
 	u32 link;
 	u32 reg_val;
 	int video_num;
-	int layer_num = video_zoom->layer_num;
+	u32 layer_num = video_zoom->layer_num;
+
+	if (layer_num >= LOONGGPU_DC_MAX_LAYERS ||
+	    !dc_layer_dims_valid(video_zoom->l_width, video_zoom->l_height) ||
+	    !dc_layer_dims_valid(video_zoom->sam_width, video_zoom->sam_height))
+		return -EINVAL;
 
 	crtc = drm_crtc_find(dev, filp, video_zoom->crtc_id);
 	if (!crtc) {
@@ -1033,10 +1174,13 @@ int video_zoom_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	DRM_INFO("[CRTC:%d:%s] index:%d\n", crtc->base.id, crtc->name, crtc->index);
 
 	link = crtc->index;
+	if (link >= adev->dc->link_info_count || !adev->dc->link_info[link].crtc)
+		return -ENODEV;
 	video_num = adev->dc->link_info[link].crtc->dc_video.video_num;
 	DRM_INFO("%s back_width:%d back_height:%d scr_width:%d scr_height:%d\n", __func__,
 		video_zoom->back_width, video_zoom->sam_height, video_zoom->l_width, video_zoom->l_height);
 
+	mutex_lock(&adev->dc->layer_lock);
 	video_config_ok(adev, video_num, 0);
 
 	DRM_INFO("du:%#X dv:%#X\n", video_zoom->du, video_zoom->dv);
@@ -1055,12 +1199,16 @@ int video_zoom_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 
 	video_config_ok(adev, video_num, 1);
 
+	mutex_unlock(&adev->dc->layer_lock);
 	return ret;
 }
 
 int layer_zoom_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 {
 	struct loonggpu_device *adev = dev->dev_private;
+
+	if (!adev->accel_working)
+		return -EBUSY;
 	struct drm_loonggpu_layer_zoom *layer_zoom = data;
 	struct drm_crtc *crtc;
 	u32 ret = 0;
@@ -1077,12 +1225,18 @@ int layer_zoom_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	DRM_INFO("[CRTC:%d:%s] index:%d\n", crtc->base.id, crtc->name, crtc->index);
 
 	link = crtc->index;
+	if (link >= adev->dc->link_info_count || !adev->dc->link_info[link].crtc)
+		return -ENODEV;
 	video_num = adev->dc->link_info[link].crtc->dc_video.video_num;
 	layer_num = layer_zoom->layer_num;
+	if (layer_num >= LOONGGPU_DC_MAX_LAYERS ||
+	    !dc_layer_dims_valid(layer_zoom->l_width, layer_zoom->l_height))
+		return -EINVAL;
 	DRM_INFO("%s link:%d layer_num:%d\n", __func__, link, layer_zoom->layer_num);
 	DRM_INFO("%s sam_width:%d sam_height:%d l_width:%d l_height:%d\n", __func__,
 		layer_zoom->sam_width, layer_zoom->sam_height, layer_zoom->l_width, layer_zoom->l_height);
 
+	mutex_lock(&adev->dc->layer_lock);
 	video_config_ok(adev, video_num, 0);
 
 	DRM_INFO("du:%#X dv:%#X\n", layer_zoom->du, layer_zoom->dv);
@@ -1101,12 +1255,16 @@ int layer_zoom_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 
 	video_config_ok(adev, video_num, 1);
 
+	mutex_unlock(&adev->dc->layer_lock);
 	return ret;
 }
 
 int layer_tile_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 {
 	struct loonggpu_device *adev = dev->dev_private;
+
+	if (!adev->accel_working)
+		return -EBUSY;
 	struct drm_loonggpu_layer_tile *layer_tile = data;
 	struct drm_crtc *crtc;
 	u32 ret = 0;
@@ -1123,9 +1281,15 @@ int layer_tile_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	DRM_INFO("[CRTC:%d:%s] index:%d\n", crtc->base.id, crtc->name, crtc->index);
 
 	link = crtc->index;
+	if (link >= adev->dc->link_info_count || !adev->dc->link_info[link].crtc)
+		return -ENODEV;
 	video_num = adev->dc->link_info[link].crtc->dc_video.video_num;
 	layer_num = layer_tile->layer_num;
+	if (layer_num >= LOONGGPU_DC_MAX_LAYERS ||
+	    !dc_layer_dims_valid(layer_tile->l_width, layer_tile->l_height))
+		return -EINVAL;
 
+	mutex_lock(&adev->dc->layer_lock);
 	video_config_ok(adev, video_num, 0);
 
 	switch (layer_tile->tile_mode) {
@@ -1134,7 +1298,7 @@ int layer_tile_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 		reg_val &= ~(3 << 14);
 		dc_writel(adev, gdc_reg->video_reg[video_num].layinfo[layer_num], reg_val);
 		break;
-	case 1: //tile4
+	case 1: /* tile4 */
 		reg_val = dc_readl(adev, gdc_reg->video_reg[video_num].layinfo[layer_num]);
 		reg_val &= ~(2 << 14);
 		reg_val |= (2 << 14); /* tile24 */
@@ -1144,12 +1308,16 @@ int layer_tile_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 
 	video_config_ok(adev, video_num, 1);
 
+	mutex_unlock(&adev->dc->layer_lock);
 	return ret;
 }
 
 int layer_rotate_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 {
 	struct loonggpu_device *adev = dev->dev_private;
+
+	if (!adev->accel_working)
+		return -EBUSY;
 	struct drm_loonggpu_layer_rotate *layer_rotate = data;
 	struct drm_crtc *crtc;
 	u32 ret = 0;
@@ -1167,8 +1335,13 @@ int layer_rotate_ioctl(struct drm_device *dev, void *data, struct drm_file *filp
 	DRM_INFO("[CRTC:%d:%s] index:%d\n", crtc->base.id, crtc->name, crtc->index);
 
 	link = crtc->index;
+	if (link >= adev->dc->link_info_count || !adev->dc->link_info[link].crtc)
+		return -ENODEV;
 	video_num = adev->dc->link_info[link].crtc->dc_video.video_num;
 	layer_num = layer_rotate->layer_num;
+	if (layer_num >= LOONGGPU_DC_MAX_LAYERS ||
+	    !dc_layer_dims_valid(layer_rotate->l_width, layer_rotate->l_height))
+		return -EINVAL;
 
 	switch (layer_rotate->rotate_angle) {
 	case 0:
@@ -1183,8 +1356,11 @@ int layer_rotate_ioctl(struct drm_device *dev, void *data, struct drm_file *filp
 	case 270:
 		angle = 3;
 		break;
+	default:
+		return -EINVAL;
 	}
 
+	mutex_lock(&adev->dc->layer_lock);
 	video_config_ok(adev, video_num, 0);
 
 	DRM_INFO("%s link:%d angle:%d layer:%d\n", __func__, link, angle, layer_rotate->layer_num);
@@ -1196,49 +1372,40 @@ int layer_rotate_ioctl(struct drm_device *dev, void *data, struct drm_file *filp
 
 	video_config_ok(adev, video_num, 1);
 
+	mutex_unlock(&adev->dc->layer_lock);
 	return ret;
 }
 
 int dc_get_meta_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 {
 	struct loonggpu_device *adev = dev->dev_private;
-	void *meta_vaddr;
-	struct file *file;
-	const char *path = "/root/meta_data";
-	char *buf;
-	loff_t pos;
-	ssize_t written;
-	u32 ret = 0;
 
-	loonggpu_bo_kmap(adev->zip_meta.robj, &meta_vaddr);
-	buf = (char *)meta_vaddr;
+	(void)data;
+	(void)filp;
 
-	file = filp_open(path, O_CREAT | O_RDWR, 0644);
-	if (IS_ERR(file)) {
-		DRM_INFO("ERROR opening file %s\n", path);
-		return -1;
-	}
+	if (!adev->accel_working)
+		return -EBUSY;
 
-	file_start_write(file);
-	pos = 0;
-	written = kernel_write(file, buf, adev->zip_meta.mask, &pos);
-
-	file_end_write(file);
-	filp_close(file, NULL);
-
-	if (written < 0) {
-		DRM_INFO("Write error %ld\n", written);
-		return -1;
-	}
-
-	DRM_INFO("Wrote %zd butes to %s\n", written, path);
-
-	return ret;
+	/*
+	 * The zip meta buffer is a diagnostic, readable through the
+	 * "loonggpu_zip_meta" debugfs node, which is deliberately not a stable
+	 * ABI.  It is not handed to userspace through this ioctl: the ioctl is
+	 * DRM_AUTH|DRM_RENDER_ALLOW, and a kernel-chosen path written as an ioctl
+	 * side effect would let the kernel pick the file, the mode and the
+	 * moment.
+	 */
+	return -EOPNOTSUPP;
 }
 
 int dc_set_meta_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 {
 	struct loonggpu_device *adev = dev->dev_private;
+
+	if (!adev->accel_working)
+		return -EBUSY;
+
+	if (!adev->zip_meta.ptr)
+		return -ENODEV;
 
 	memset(adev->zip_meta.ptr, 0x00, adev->zip_meta.table_size);
 

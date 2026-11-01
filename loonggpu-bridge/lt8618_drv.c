@@ -867,8 +867,8 @@ int bridge_phy_lt8618_init(struct loonggpu_dc_bridge *dc_bridge)
 	lt8618_phy = bridge_phy_alloc(dc_bridge);
 
 	lt8618_dev = kmalloc(sizeof(struct lt8618_device), GFP_KERNEL);
-	if (IS_ERR(lt8618_dev))
-		return PTR_ERR(lt8618_dev);
+	if (!lt8618_dev)
+		return -ENOMEM;
 
 	lt8618_phy->priv = lt8618_dev;
 

@@ -72,9 +72,7 @@ static void loonggpu_display_flip_work_func(struct work_struct *__work)
 		if (loonggpu_display_flip_handle_fence(work, &work->shared[i]))
 			return;
 
-	/* Wait until we're out of the vertical blank period before the one
-	 * targeted by the flip
-	 */
+	/* Wait out the vblank before the one the flip targets. */
 	if (loonggpu_crtc->enabled &&
 	    (loonggpu_display_get_crtc_scanoutpos(adev->ddev, work->crtc_id, 0,
 						&vpos, &hpos, NULL, NULL,
@@ -87,7 +85,7 @@ static void loonggpu_display_flip_work_func(struct work_struct *__work)
 		return;
 	}
 
-	/* We borrow the event spin lock for protecting flip_status */
+	/* the event spin lock protects pflip_status */
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 
 	/* Do the flip (mmio) */
@@ -212,7 +210,7 @@ int loonggpu_display_crtc_page_flip_target(struct drm_crtc *crtc,
 	work->target_vblank = target - (uint32_t)drm_crtc_vblank_count(crtc) +
 		loonggpu_get_vblank_counter_kms(dev, work->crtc_id);
 
-	/* we borrow the event spin lock for protecting flip_wrok */
+	/* the event spin lock protects pflip_status and pflip_works */
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (loonggpu_crtc->pflip_status != LOONGGPU_FLIP_NONE) {
 		DRM_DEBUG_DRIVER("flip queue: crtc already busy\n");
@@ -329,6 +327,8 @@ loonggpu_display_user_framebuffer_create(struct drm_device *dev,
 	bo->is_other_gpu_share = !!bo->prime_shared_count;
 	if (obj->import_attach && !bo->is_other_gpu_share) {
 		DRM_DEBUG_KMS("Cannot create framebuffer from imported dma_buf\n");
+		/* drm_gem_object_lookup() took a reference; drop it. */
+		lg_drm_gem_object_put(obj);
 		return ERR_PTR(-EINVAL);
 	}
 
@@ -431,15 +431,12 @@ int loonggpu_display_get_crtc_scanoutpos(struct drm_device *dev,
 	    *hpos = *vpos - vbl_start;
 	}
 
-	/* Fudge vblank to start a few scanlines earlier to handle the
-	 * problem that vblank irqs fire a few scanlines before start
-	 * of vblank. Some driver internal callers need the true vblank
-	 * start to be used and signal this via the USE_REAL_VBLANKSTART flag.
-	 *
-	 * The cause of the "early" vblank irq is that the irq is triggered
-	 * by the line buffer logic when the line buffer read position enters
-	 * the vblank, whereas our crtc scanout position naturally lags the
-	 * line buffer read position.
+	/* Fudge vblank to start a few scanlines earlier, because vblank irqs
+	 * fire before the start of vblank: the irq is triggered by the line
+	 * buffer logic when the line buffer read position enters the vblank,
+	 * while the crtc scanout position lags the line buffer read position.
+	 * Driver-internal callers that need the true vblank start say so with
+	 * USE_REAL_VBLANKSTART.
 	 */
 	if (!(flags & USE_REAL_VBLANKSTART))
 		vbl_start -= adev->mode_info.crtcs[pipe]->lb_vblank_lead_lines;

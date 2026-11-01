@@ -599,7 +599,7 @@ int internal_bridge_ls2k3000_register(struct loonggpu_dc_bridge *dc_bridge)
 			dc_bridge->adev->dc->link_info[index].connector;
 
 	ls2k3000_phy = kzalloc(sizeof(*ls2k3000_phy), GFP_KERNEL);
-	if (IS_ERR(ls2k3000_phy)) {
+	if (!ls2k3000_phy) {
 		DRM_ERROR("Failed to alloc loonggpu bridge phy!\n");
 		return -1;
 	}

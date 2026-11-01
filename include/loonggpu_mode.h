@@ -179,5 +179,6 @@ void loonggpu_fbdev_set_suspend(struct loonggpu_device *adev, int state);
 bool loonggpu_fbdev_robj_is_fb(struct loonggpu_device *adev, struct loonggpu_bo *robj);
 int loonggpu_align_pitch(struct loonggpu_device *adev, int width, int bpp, bool tiled);
 int loonggpu_display_modeset_create_props(struct loonggpu_device *adev);
+void loonggpu_dc_flip_abort_pending(struct loonggpu_device *adev);
 int loonggpufb_create(struct drm_fb_helper *helper, struct drm_fb_helper_surface_size *sizes);
 #endif /* __LOONGGPU_MODE_H__ */

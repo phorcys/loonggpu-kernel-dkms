@@ -656,8 +656,8 @@ int bridge_phy_lt8718_init(struct loonggpu_dc_bridge *dc_bridge)
         lt8718_phy = bridge_phy_alloc(dc_bridge);
 
         lt8718_dev = kmalloc(sizeof(struct lt8718_device), GFP_KERNEL);
-        if (IS_ERR(lt8718_dev))
-            return PTR_ERR(lt8718_dev);
+        if (!lt8718_dev)
+            return -ENOMEM;
 
 	lt8718_phy->is_ext_encoder = true;
         lt8718_dev->status = 1;

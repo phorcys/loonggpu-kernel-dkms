@@ -1086,6 +1086,7 @@ static bool dc_links_init(struct loonggpu_dc *dc)
 		return false;
 
 	dc->link_info = link_info;
+	dc->link_info_count = links;
 
 	for (i = 0; i < links; i++) {
 		crtc_resource = dc_get_vbios_resource(dc->vbios, i, LOONGGPU_RESOURCE_CRTC);
@@ -1161,6 +1162,7 @@ static struct loonggpu_dc *dc_construct(struct loonggpu_device *adev)
 
 	INIT_LIST_HEAD(&dc->crtc_list);
 	INIT_LIST_HEAD(&dc->encoder_list);
+	mutex_init(&dc->layer_lock);
 
 	status = dc_vbios_init(dc);
 	if (!status) {
@@ -1193,7 +1195,8 @@ static void dc_destruct(struct loonggpu_dc *dc)
 
 bool dc_submit_timing_update(struct loonggpu_dc *dc, u32 link, struct dc_timing_info *timing)
 {
-	if (IS_ERR_OR_NULL(dc) || (link >= dc->links))
+	if (IS_ERR_OR_NULL(dc) || (link >= dc->links) ||
+	    !dc->link_info[link].crtc)
 		return false;
 
 	return dc->hw_ops->crtc_timing_set(dc->link_info[link].crtc, timing);
@@ -1201,7 +1204,8 @@ bool dc_submit_timing_update(struct loonggpu_dc *dc, u32 link, struct dc_timing_
 
 bool dc_submit_plane_update(struct loonggpu_dc *dc, u32 link, struct dc_plane_update *update)
 {
-	if (IS_ERR_OR_NULL(dc) || (link >= dc->links))
+	if (IS_ERR_OR_NULL(dc) || (link >= dc->links) ||
+	    !dc->link_info[link].crtc)
 		return false;
 
 	return dc_crtc_plane_update(dc->link_info[link].crtc, update);
@@ -1226,7 +1230,11 @@ static void manage_dc_msg_interrupts(struct loonggpu_device *adev,
 {
 	unsigned type;
 	struct loonggpu_dc_crtc *dc_crtc = adev->dc->link_info[acrtc->crtc_id].crtc;
-	int video_num = dc_crtc->dc_video.video_num;
+	int video_num;
+
+	if (!dc_crtc)
+		return;
+	video_num = dc_crtc->dc_video.video_num;
 
 	type = get_irq_msg_type(video_num, VIDEO_IRQ_MEM_ACC_DONE);
 
@@ -1260,8 +1268,11 @@ static int loonggpu_dc_meta_enable(struct loonggpu_device *adev, bool clear)
 	}
 
 	r = loonggpu_bo_kmap(adev->dc->meta_bo, &adev->dc->meta_cpu_addr);
-	if (r)
+	if (r) {
 		loonggpu_bo_unpin(adev->dc->meta_bo);
+		loonggpu_bo_unreserve(adev->dc->meta_bo);
+		return r;
+	}
 	loonggpu_bo_unreserve(adev->dc->meta_bo);
 
 	adev->dc->meta_gpu_addr = loonggpu_bo_gpu_offset(adev->dc->meta_bo);
@@ -1361,6 +1372,20 @@ static int loonggpu_dc_atomic_commit(struct drm_device *dev,
 				  struct drm_atomic_state *state,
 				  bool nonblock)
 {
+	struct loonggpu_device *adev = dev->dev_private;
+
+	/*
+	 * A failed GPU reset leaves the device wedged and its VRAM contents
+	 * lost (loonggpu_device_reset clears accel_working).  The command
+	 * submission path already refuses work in that state; the modeset path
+	 * must too.  Otherwise the atomic commit runs against the lost
+	 * resources, the commit cleanup dereferences a stale CRTC state, and
+	 * the oops that follows leaves the DRM global lock held and wedges
+	 * every DRM user, the display included.
+	 */
+	if (adev && !adev->accel_working)
+		return -EBUSY;
+
 	return drm_atomic_helper_commit(dev, state, nonblock);
 }
 
@@ -1371,6 +1396,8 @@ static void loonggpu_output_poll_changed(struct drm_device *dev)
 
        for (i = 0; i < adev->dc->links; i++) {
                struct loonggpu_dc_crtc *dc_crtc = adev->dc->link_info[i].crtc;
+               if (!dc_crtc || !dc_crtc->timing)
+                       continue;
                dc_crtc->timing->clock = 0;
        }
        drm_fb_helper_hotplug_event(dev->fb_helper);
@@ -1400,6 +1427,55 @@ static bool modereset_required(struct drm_crtc_state *crtc_state)
 		return false;
 
 	return !crtc_state->enable || !crtc_state->active;
+}
+
+/*
+ * Abort every flip the display block still thinks is in flight.
+ *
+ * A reset voids them: the DC block loses the commit, so the completion
+ * interrupt that would have cleared acrtc->event and pflip_status never
+ * arrives and both stay set.  The next atomic commit then trips
+ * prepare_flip_isr()'s WARN_ON(acrtc->event) and the "already busy" check in
+ * loonggpu_dc_commit_planes(), and never programs a new flip, so every
+ * userspace flip_done waits out its timeout.  The hotplug event the recovery
+ * sends makes userspace re-modeset, but it cannot clear this driver's own
+ * bookkeeping.
+ *
+ * The vblank reference taken when the flip was queued is dropped here for the
+ * same reason: the ISR that would have dropped it (dc_handle_vsync_irq()) is
+ * the one that no longer runs.
+ */
+void loonggpu_dc_flip_abort_pending(struct loonggpu_device *adev)
+{
+	struct drm_device *dev;
+	struct drm_crtc *crtc;
+
+	if (!adev || !adev->ddev)
+		return;
+	dev = adev->ddev;
+
+	drm_for_each_crtc(crtc, dev) {
+		struct loonggpu_crtc *acrtc = to_loonggpu_crtc(crtc);
+		struct drm_pending_vblank_event *event = NULL;
+		unsigned long flags;
+
+		spin_lock_irqsave(&dev->event_lock, flags);
+		if (acrtc->pflip_status != LOONGGPU_FLIP_NONE || acrtc->event) {
+			event = acrtc->event;
+			acrtc->event = NULL;
+			acrtc->pflip_status = LOONGGPU_FLIP_NONE;
+			/* Same call, same lock, same context as the ISR. */
+			if (event)
+				drm_crtc_send_vblank_event(crtc, event);
+		}
+		spin_unlock_irqrestore(&dev->event_lock, flags);
+
+		if (event) {
+			drm_crtc_vblank_put(crtc);
+			DRM_INFO("crtc %d: aborted a page flip the reset voided\n",
+				 acrtc->crtc_id);
+		}
+	}
 }
 
 static void prepare_flip_isr(struct loonggpu_crtc *acrtc)
@@ -1464,9 +1540,7 @@ static void loonggpu_dc_do_flip(struct drm_crtc *crtc,
 
 	loonggpu_bo_unreserve(abo);
 
-	/* Wait until we're out of the vertical blank period before the one
-	 * targeted by the flip
-	 */
+	/* Wait out the vblank before the one the flip targets. */
 	while ((acrtc->enabled &&
 		(loonggpu_display_get_crtc_scanoutpos(adev->ddev, acrtc->crtc_id,
 						    0, &vpos, &hpos, NULL,
@@ -1495,6 +1569,15 @@ static void loonggpu_dc_do_flip(struct drm_crtc *crtc,
 			DRM_INFO("Flipping with unaligned screen x: %d\n", crtc->x);
 		if (fb->width % 8)
 			DRM_INFO("Flipping with unaligned fb width x: %d\n", fb->width);
+	}
+
+	/* tiling_flags come from userspace at BO creation, so an array mode
+	 * that is neither linear nor 4x4-tiled would leave crtc_address
+	 * uninitialised and program a stack value as the scanout address. */
+	if (crtc_array_mode != 0 && crtc_array_mode != 2) {
+		DRM_ERROR("unsupported array mode %llu on flip\n", crtc_array_mode);
+		kfree(plane);
+		return;
 	}
 
 	switch (crtc_array_mode) {
@@ -1588,15 +1671,26 @@ static void loonggpu_dc_do_flip(struct drm_crtc *crtc,
 
 		r = bpipe_draw_cs_copy(ring, &sbox, &dbox, &sbo, &dbo);
 		if (r) {
-			DRM_ERROR("%s : bpipe_draw_cs_copy error\r\n", __FUNCTION__);
+			/*
+			 * The destination holds the previous frame, a coherent
+			 * image, so the flip can still complete.  Claiming the
+			 * copy is DONE would instead authorise the next stage to
+			 * reuse the source while the engine may still be reading
+			 * it, so the status is left alone and the next vertical
+			 * blank retries the copy.
+			 */
+			DRM_ERROR("%s : the copy did not complete (%d); not marking it done\r\n",
+				  __FUNCTION__, r);
 		}
 
 		plane->primary.address.low_part = lower_32_bits(disp_bo->gpu_addr);
 		plane->primary.address.high_part = upper_32_bits(disp_bo->gpu_addr);
 
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		acrtc->pflip_copy = LOONGGPU_FLIP_COPY_DONE;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (!r) {
+			spin_lock_irqsave(&crtc->dev->event_lock, flags);
+			acrtc->pflip_copy = LOONGGPU_FLIP_COPY_DONE;
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		}
 	}
 
 	/* Flip */
@@ -1632,10 +1726,14 @@ static void loonggpu_dc_commit_planes(struct drm_atomic_state *state,
 	struct loonggpu_dc_crtc *dc_crtc = adev->dc->link_info[acrtc->crtc_id].crtc;
 	struct drm_framebuffer *modeset_fbs[1];
 	int planes_count = 0;
+	bool vblank_taken = false;
 	uint64_t tiling_flags = 0;
 	unsigned long flags;
 	uint32_t i;
 	int x, y, cpp, ret;
+
+	if (!dc_crtc)
+		return;
 
 	/* update planes when needed */
 	for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
@@ -1656,8 +1754,8 @@ static void loonggpu_dc_commit_planes(struct drm_atomic_state *state,
                 if (!new_crtc_state->active)
                         continue;
 
-		x = plane->state->crtc->x;
-		y = plane->state->crtc->y;
+		x = crtc->x;
+		y = crtc->y;
 		pflip_needed = !state->allow_modeset;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -1680,10 +1778,23 @@ static void loonggpu_dc_commit_planes(struct drm_atomic_state *state,
 			*wait_for_vblank = lg_drm_crtc_state_async_flip(
 						new_pcrtc_state) ? false : true;
 
-			/* TODO: Needs rework for multiplane flip */
-			if (plane->type == DRM_PLANE_TYPE_PRIMARY)
+			/*
+			 * dc_handle_vsync_irq() releases exactly one vblank
+			 * reference per armed flip, and a flip is armed
+			 * (prepare_flip_isr()) only when the commit carries a
+			 * page-flip event.  Take the reference under the same
+			 * condition and once per CRTC: taking it for every
+			 * primary-plane commit leaked it for commits with no
+			 * event, while arming a flip on a non-primary plane
+			 * without taking it underflowed the count when the flip
+			 * completed.
+			 */
+			if (acrtc->base.state->event && !vblank_taken) {
 				drm_crtc_vblank_get(crtc);
+				vblank_taken = true;
+			}
 
+			/* TODO: Needs rework for multiplane flip */
 			loonggpu_dc_do_flip(crtc, fb,
 				(uint32_t)drm_crtc_vblank_count(crtc) + *wait_for_vblank);
 		}
@@ -1721,6 +1832,8 @@ static void loonggpu_dc_commit_planes(struct drm_atomic_state *state,
 		if (unlikely(ret)) {
 			if (ret != -ERESTARTSYS)
 				DRM_ERROR("Unable to reserve buffer: %d\n", ret);
+			kfree(timing);
+			kfree(plane);
 			return;
 		}
 		loonggpu_bo_get_tiling_flags(bo, &tiling_flags);
@@ -1799,6 +1912,10 @@ static void loonggpu_dc_commit_planes(struct drm_atomic_state *state,
 			x = ALIGN(x, 8);
 			address = afb->address + y * timing->stride + x * cpp * 4;
 			break;
+		default:
+			DRM_ERROR("unsupported array mode %u\n", dc_crtc->array_mode);
+			address = afb->address + y * timing->stride + ALIGN(x, align) * cpp;
+			break;
 		}
 
 		plane->primary.address.low_part = lower_32_bits(address);
@@ -1847,9 +1964,11 @@ static void loonggpu_dc_commit_planes(struct drm_atomic_state *state,
 
 		dc_submit_timing_update(adev->dc, acrtc->crtc_id, timing);
 
-		bridge = adev->mode_info.encoders[acrtc->crtc_id]->bridge;
-		if (bridge)
-			bridge_phy_mode_set(bridge, mode, NULL);
+		if (adev->mode_info.encoders[acrtc->crtc_id]) {
+			bridge = adev->mode_info.encoders[acrtc->crtc_id]->bridge;
+			if (bridge)
+				bridge_phy_mode_set(bridge, mode, NULL);
+		}
 
 		kfree(plane);
 		kfree(timing);
@@ -1870,15 +1989,16 @@ static void loonggpu_dc_atomic_commit_tail(struct drm_atomic_state *state)
 	struct loonggpu_dc_crtc *dc_crtc;
 
 	/*
-	 * We evade vblanks and pflips on crtc that
-	 * should be changed. We do it here to flush & disable
-	 * interrupts before drm_swap_state is called in drm_atomic_helper_commit
-	 * it will update crtc->dm_crtc_state->stream pointer which is used in
-	 * the ISRs.
+	 * Vblanks and pflips are evaded for the crtcs that change, here, so
+	 * the interrupts are flushed and disabled before drm_swap_state in
+	 * drm_atomic_helper_commit updates crtc->dm_crtc_state->stream, the
+	 * pointer the ISRs use.
 	 */
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
 		struct loonggpu_crtc *acrtc = to_loonggpu_crtc(crtc);
 		dc_crtc = adev->dc->link_info[acrtc->crtc_id].crtc;
+		if (!dc_crtc)
+			continue;
 
 		if (old_crtc_state->active && !new_crtc_state->active) {
 			if (drm_atomic_crtc_needs_modeset(new_crtc_state)) {
@@ -1949,6 +2069,8 @@ static void loonggpu_dc_atomic_commit_tail(struct drm_atomic_state *state)
 	for_each_new_crtc_in_state(state, crtc, new_crtc_state, j) {
 		struct loonggpu_crtc *acrtc = to_loonggpu_crtc(crtc);
 		dc_crtc = adev->dc->link_info[acrtc->crtc_id].crtc;
+		if (!dc_crtc)
+			continue;
 
 		if (!new_crtc_state->active) {
 			dc_crtc->timing->clock = 0;
@@ -1983,8 +2105,7 @@ static void loonggpu_dc_atomic_commit_tail(struct drm_atomic_state *state)
 	drm_atomic_helper_cleanup_planes(dev, state);
 
 	/* Finally, drop a runtime PM reference for each newly disabled CRTC,
-	 * so we can put the GPU into runtime suspend if we're not driving any
-	 * displays anymore
+	 * so the GPU can runtime suspend once it drives no display.
 	 */
 	for (i = 0; i < crtc_disable_count; i++)
 		pm_runtime_put_autosuspend(dev->dev);
@@ -2030,6 +2151,8 @@ static void loonggpu_attach_encoder_connector(struct loonggpu_device *adev)
 	for (i = 0; i < adev->mode_info.num_crtc; i++) {
 		lconnector = adev->mode_info.connectors[i];
 		lencoder = adev->mode_info.encoders[i];
+		if (!lconnector || !lencoder)
+			continue;
 		drm_connector_attach_encoder(&lconnector->base, &lencoder->base);
 	}
 }
@@ -2105,6 +2228,8 @@ static int dc_initialize_drm_device(struct loonggpu_device *adev)
 
 	for (i = 0; i < links; i++) {
 		crtc = adev->dc->link_info[i].crtc;
+		if (!crtc)
+			continue;
 		for (j = 0; j < crtc->interfaces; j++) {
 			if (crtc->intf[j].type == INTERFACE_DP) {
 				create_virtual_connector(adev->ddev);
@@ -2125,6 +2250,10 @@ fail:
 
 static void loonggpu_dc_fini(struct loonggpu_device *adev)
 {
+	/* Drop the VRAM pins and references the layer ioctls own before the
+	 * display engine state is torn down. */
+	loonggpu_dc_video_release_layers(adev);
+
 	drm_mode_config_cleanup(adev->ddev);
 	/*
 	 * TODO: pageflip, vlank interrupt
@@ -2657,10 +2786,14 @@ static int dc_sw_init(void *handle)
 	}
 
 	adev->dc = dc_construct(adev);
-	if (adev->dc) {
+	if (!IS_ERR_OR_NULL(adev->dc)) {
 		DRM_INFO("LOONGGPU Display Core initialized with v%s!\n", DC_VER);
 	} else {
 		DRM_INFO("LOONGGPU Display Core failed to init with v%s!\n", DC_VER);
+		/* dc_construct() returns an ERR_PTR on allocation failure; leaving
+		 * one in adev->dc would make every later adev->dc->... a wild
+		 * dereference.  Normalise it to NULL for the error path. */
+		adev->dc = NULL;
 		goto error;
 	}
 
@@ -2677,6 +2810,8 @@ static int dc_sw_init(void *handle)
 
 	sw_ops = adev->dc->sw_ops;
 	for (i = 0; i < adev->dc->links; i++) {
+		if (!adev->dc->link_info[i].crtc)
+			continue;
 		sw_ops->dc_topology_init(adev->dc->link_info[i].crtc);
 	}
 
@@ -2718,6 +2853,8 @@ static int dc_hw_init(void *handle)
 		adev->dc->hw_ops = &ls9a1000_dc_hw_ops;
 
 	for (i = 0; i < adev->dc->links; i++) {
+		if (!adev->dc->link_info[i].crtc)
+			continue;
 		dc_interface_init(adev->dc->link_info[i].crtc);
 	}
 
@@ -2767,7 +2904,8 @@ static void loonggpu_dc_crtc_suspend(struct loonggpu_dc *dc)
 	struct loonggpu_dc_crtc *dc_crtc;
 
 	list_for_each_entry(dc_crtc, &dc->crtc_list, node) {
-		memset(dc_crtc->timing, 0, sizeof(struct dc_timing_info));
+		if (dc_crtc->timing)
+			memset(dc_crtc->timing, 0, sizeof(struct dc_timing_info));
 	}
 }
 
@@ -2777,9 +2915,22 @@ static int dc_suspend(void *handle)
 	struct loonggpu_dc *dc = adev->dc;
 	struct loonggpu_dc_crtc *dc_crtc;
 
-	WARN_ON(adev->dc->cached_state);
+	/*
+	 * The recovery chain can suspend the display twice - a reset that fails
+	 * at the pipe level is followed by a full reset - without a resume in
+	 * between.  The second suspend would overwrite the state the first one
+	 * saved and nothing could restore the display afterwards, so an
+	 * already-suspended display is left alone.
+	 */
+	if (adev->dc->cached_state)
+		return 0;
 
 	adev->dc->cached_state = drm_atomic_helper_suspend(adev->ddev);
+	if (IS_ERR(adev->dc->cached_state)) {
+		dev_err(adev->dev, "display suspend failed: %ld\n",
+			PTR_ERR(adev->dc->cached_state));
+		adev->dc->cached_state = NULL;
+	}
 
 	list_for_each_entry(dc_crtc, &dc->crtc_list, node) {
 		dc_interface_suspend(dc_crtc);
@@ -2808,33 +2959,49 @@ static int dc_resume(void *handle)
 	void *kptr;
 	int i;
 
-	for_each_new_crtc_in_state(dc->cached_state, crtc, new_crtc_state, i)
-		new_crtc_state->active_changed = true;
+	/*
+	 * A GPU reset resumes the IP blocks through
+	 * loonggpu_device_ip_resume_phase2() without a matching dc_suspend(),
+	 * so cached_state can be NULL, and drm_atomic_helper_suspend() can
+	 * fail, which leaves an ERR_PTR there.  Neither is a valid atomic
+	 * state and dereferencing one oopses.  Only a real state is restored;
+	 * the display hardware is re-initialised below either way.
+	 */
+	if (IS_ERR(dc->cached_state))
+		dc->cached_state = NULL;
 
-	for_each_oldnew_plane_in_state(dc->cached_state, plane, old_plane_state, new_plane_state, i) {
-		fb = new_plane_state->fb;
-		if (!fb)
-			continue;
-		afb = to_loonggpu_framebuffer(fb);
-		if (!afb)
-			continue;
-		abo = gem_to_loonggpu_bo(fb->obj[0]);
-		if (!abo)
-			continue;
-		kptr = loonggpu_bo_kptr(abo);
-		if (!kptr)
-			continue;
-		memset(kptr, 0, afb->base.height * afb->base.pitches[0]);
+	if (dc->cached_state) {
+		for_each_new_crtc_in_state(dc->cached_state, crtc, new_crtc_state, i)
+			new_crtc_state->active_changed = true;
+
+		for_each_oldnew_plane_in_state(dc->cached_state, plane, old_plane_state, new_plane_state, i) {
+			fb = new_plane_state->fb;
+			if (!fb || !fb->obj[0])
+				continue;
+			afb = to_loonggpu_framebuffer(fb);
+			if (!afb)
+				continue;
+			abo = gem_to_loonggpu_bo(fb->obj[0]);
+			if (!abo)
+				continue;
+			kptr = loonggpu_bo_kptr(abo);
+			if (!kptr)
+				continue;
+			memset(kptr, 0, afb->base.height * afb->base.pitches[0]);
+		}
 	}
 
 	for (i = 0; i < dc->links; i++) {
 		dc_crtc = dc->link_info[i].crtc;
+		if (!dc_crtc)
+			continue;
 		dc_interface_resume(dc_crtc);
 	}
 
-	drm_atomic_helper_resume(ddev, dc->cached_state);
-
-	dc->cached_state = NULL;
+	if (dc->cached_state) {
+		drm_atomic_helper_resume(ddev, dc->cached_state);
+		dc->cached_state = NULL;
+	}
 
 	loonggpu_dc_meta_enable(adev, true);
 	dc_irq_hw_init(adev);

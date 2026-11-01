@@ -217,8 +217,8 @@ bool dc_crtc_timing_set(struct loonggpu_dc_crtc *crtc, struct dc_timing_info *ti
 	u32 hdisplay, cur_hdisplay;
 	u32 hsync, cur_hsync;
 	u32 vdisplay, cur_vdisplay;
-	u32 vsync, cur_vsync;
-	u32 panel_cfg, cur_panel_cfg;
+	u32 vsync;
+	u32 panel_cfg;
 	u32 fixed_vsync_start = 0;
 	u32 fixed_vsync_end = 0;
 
@@ -248,6 +248,9 @@ bool dc_crtc_timing_set(struct loonggpu_dc_crtc *crtc, struct dc_timing_info *ti
 		crtc_cfg |= CRTC_CFG_TILE4x4;
 		stride_reg = timing->stride * 4;
 		break;
+	default:
+		DRM_ERROR("unsupported array mode %u\n", crtc->array_mode);
+		return false;
 	}
 
 	aconnector = adev->mode_info.connectors[link];
@@ -314,8 +317,6 @@ bool dc_crtc_timing_set(struct loonggpu_dc_crtc *crtc, struct dc_timing_info *ti
 	cur_hdisplay = dc_readl(adev, gdc_reg->crtc_reg[link].hdisplay);
 	cur_hsync = dc_readl(adev, gdc_reg->crtc_reg[link].hsync);
 	cur_vdisplay = dc_readl(adev, gdc_reg->crtc_reg[link].vdisplay);
-	cur_vsync = dc_readl(adev, gdc_reg->crtc_reg[link].vsync);
-	cur_panel_cfg = dc_readl(adev, gdc_reg->crtc_reg[link].panelcfg);
 	cur_crtc_cfg = dc_readl(adev, gdc_reg->crtc_reg[link].cfg);
 	cur_crtc_cfg &= CRTC_CFG_MASK;
 
@@ -351,10 +352,9 @@ bool dc_crtc_timing_set(struct loonggpu_dc_crtc *crtc, struct dc_timing_info *ti
 	}
 
 	/*
-		Some 2K3000 laptops and cloud terminal devices exhibit screen flickering.
-		This is resolved by adjusting the vsync_end value. This workaround is
-		limited to EDP interfaces.
-	*/
+	 * Some 2K3000 laptops and cloud terminals flicker on their panel; the
+	 * adjusted vsync_end removes it.  The workaround is limited to link 0.
+	 */
 	if (crtc->timing->fixed_vsync_end && !link) {
 		fixed_vsync_start = crtc->timing->fixed_vsync_start;
 		fixed_vsync_end = crtc->timing->fixed_vsync_end;
@@ -365,9 +365,9 @@ bool dc_crtc_timing_set(struct loonggpu_dc_crtc *crtc, struct dc_timing_info *ti
 
 	dc_writel_check(adev, gdc_reg->crtc_reg[link].cfg, crtc_cfg);
 	/*
-		To address display corruption (offset) issues on certain HP and PanSheng monitors
-		when using HDMI, implement a software workaround for this hardware-specific problem.
-	*/
+	 * Certain HP and PanSheng monitors show an offset picture over HDMI;
+	 * is_special_display() applies the panel-side workaround.
+	 */
 	is_special_display(adev, aconnector, link);
 
 	value = dc_readl(adev, gdc_reg->crtc_reg[link].cfg);
@@ -434,13 +434,15 @@ bool dc_crtc_enable(struct loonggpu_dc_crtc *dc_crtc, bool enable)
 		dc_writel(adev, gdc_reg->crtc_reg[crtc_id].vsync, vsync_val);
 	}
 
-	/* The lg_loongson_screen_state is combined with the kernel frequency driver
-	 * to achieve the long-idle function.
-	 * When all the screens are in the disable state, they should be set to enter
-	 * the long-idle state (false); otherwise, they should be set to exit
-	 * the long-idle state (true). */
+	/*
+	 * lg_loongson_screen_state() drives the kernel frequency driver's
+	 * long-idle state: false once no connected screen has its panel
+	 * enabled, true while one still does.
+	 */
 	for (i = 0; i < dc_crtc->dc->links; i++) {
 		lconnector = adev->mode_info.connectors[i];
+		if (!lconnector)
+			continue;
 		connector = &lconnector->base;
 		if (connector->status == connector_status_connected) {
 			crtc_pan = dc_readl(adev, gdc_reg->crtc_reg[i].panelcfg);
@@ -454,7 +456,8 @@ bool dc_crtc_enable(struct loonggpu_dc_crtc *dc_crtc, bool enable)
 		lg_loongson_screen_state(false);
 
 	ls_bl = adev->mode_info.backlights[crtc_id];
-	connector_type = adev->mode_info.connectors[crtc_id]->base.connector_type;
+	lconnector = adev->mode_info.connectors[crtc_id];
+	connector_type = lconnector ? lconnector->base.connector_type : -1;
 	if (ls_bl && ls_bl->power)
 		ls_bl->power(ls_bl, enable);
 	else if (backlight_device_get_by_type(BACKLIGHT_PLATFORM) &&
@@ -487,8 +490,7 @@ bool set_screen_open(struct loonggpu_dc_crtc *dc_crtc)
 	if (crtc_id >= DC_DVO_MAXLINK)
 		return false;
 
-	/* This function is called frequently, so it is advisable to
-	 * avoid performing the same task again. */
+	/* Called often: nothing to do once the crtc is already enabled. */
 	crtc_cfg = dc_readl(adev, gdc_reg->crtc_reg[crtc_id].cfg);
 	crtc_cfg &= CRTC_CFG_MASK;
 	if (crtc_cfg & CRTC_CFG_ENABLE)
@@ -496,6 +498,8 @@ bool set_screen_open(struct loonggpu_dc_crtc *dc_crtc)
 
 	for (i = 0; i < dc_crtc->dc->links; i++) {
 		lconnector = adev->mode_info.connectors[i];
+		if (!lconnector)
+			continue;
 		connector = &lconnector->base;
 		if (connector->status == connector_status_connected) {
 			lg_loongson_screen_state(true);
@@ -503,7 +507,8 @@ bool set_screen_open(struct loonggpu_dc_crtc *dc_crtc)
 		}
 	}
 
-	connector_type = adev->mode_info.connectors[crtc_id]->base.connector_type;
+	lconnector = adev->mode_info.connectors[crtc_id];
+	connector_type = lconnector ? lconnector->base.connector_type : -1;
 	ls_bl = adev->mode_info.backlights[crtc_id];
 	if (ls_bl && ls_bl->power)
 		ls_bl->power(ls_bl, true);
@@ -528,28 +533,25 @@ int dc_crtc_get_scanoutpos(struct loonggpu_device *adev, int crtc_num,
 				  u32 *vbl, u32 *position)
 {
 	struct loonggpu_dc *dc = adev->dc;
-	uint32_t v_blank_start, v_blank_end, h_position, v_position;
+	uint32_t h_position, v_position;
 	int reg_val = 0;
 
-	if (IS_ERR_OR_NULL(dc) || (crtc_num >= dc->links))
-		return false;
+	if (IS_ERR_OR_NULL(dc) || crtc_num < 0 ||
+	    crtc_num >= dc->links || crtc_num >= adev->mode_info.num_crtc)
+		return -EINVAL;
 
 	if (IS_ERR_OR_NULL(dc->link_info[crtc_num].crtc))
-		return false;
+		return -ENODEV;
 
-	if ((crtc_num < 0) || (crtc_num >= adev->mode_info.num_crtc))
-		return -EINVAL;
-	else {
-		reg_val = dc_readl(adev, gdc_reg->crtc_reg[crtc_num].display_pos);
+	reg_val = dc_readl(adev, gdc_reg->crtc_reg[crtc_num].display_pos);
 
-		v_blank_start = 0;
-		v_blank_end = 0;
-		h_position = (reg_val & 0xffff);
-		v_position = (reg_val >> 16);
+	h_position = reg_val & 0xffff;
+	v_position = (reg_val >> 16) & 0xffff;
 
-		position = 0;
-		vbl = 0;
-	}
+	/* The position register carries no vblank bounds, so none are
+	 * reported; the caller derives them from the mode instead. */
+	*vbl = 0;
+	*position = (h_position << 16) | v_position;
 
 	return 0;
 }
@@ -621,10 +623,14 @@ struct loonggpu_dc_crtc *dc_crtc_construct(struct loonggpu_dc *dc, struct crtc_r
 		return NULL;
 
 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
-	crtc->timing = kzalloc(sizeof(struct dc_timing_info), GFP_KERNEL);
-
-	if (IS_ERR_OR_NULL(crtc))
+	if (!crtc)
 		return NULL;
+
+	crtc->timing = kzalloc(sizeof(struct dc_timing_info), GFP_KERNEL);
+	if (!crtc->timing) {
+		kfree(crtc);
+		return NULL;
+	}
 
 	crtc->dc = dc;
 	crtc->resource = resource;
@@ -632,8 +638,11 @@ struct loonggpu_dc_crtc *dc_crtc_construct(struct loonggpu_dc *dc, struct crtc_r
 	crtc->dc_video.hdmi_num = 0xf;
 
 	link = crtc->resource->base.link;
-	if (link >= DC_DVO_MAXLINK)
-		return false;
+	if (link >= DC_DVO_MAXLINK) {
+		kfree(crtc->timing);
+		kfree(crtc);
+		return NULL;
+	}
 
 	list_add_tail(&crtc->node, &dc->crtc_list);
 
@@ -675,12 +684,9 @@ static const struct drm_crtc_helper_funcs loonggpu_dc_crtc_helper_funcs = {
 
 int dc_set_vblank(struct drm_crtc *crtc, bool enable)
 {
-	enum dc_irq_source irq_source;
 	struct loonggpu_crtc *acrtc = to_loonggpu_crtc(crtc);
 	struct loonggpu_device *adev = crtc->dev->dev_private;
 	struct loonggpu_irq_src *irq_src = &adev->vsync_irq;
-	irq_source = DC_IRQ_TYPE_VSYNC + acrtc->crtc_id;
-
 	if (irq_src->funcs && irq_src->funcs->set)
 		return irq_src->funcs->set(adev, irq_src, acrtc->crtc_id, enable);
 	return 0;
@@ -735,6 +741,8 @@ static void disp_work(struct work_struct *work)
 	struct bpipe_box dbox = {0};
 	struct bpipe_buffer sbo = {0};
 	struct bpipe_buffer dbo = {0};
+	/* the copy's objects, not just their addresses */
+	struct bpipe_copy_ticket ticket;
 	unsigned long flags;
 	uint64_t tiling_flags = 0;
 	int array_mode;
@@ -743,7 +751,7 @@ static void disp_work(struct work_struct *work)
 	int r;
 
 	if (drm_drv_uses_atomic_modeset(crtc->dev)) {
-		//  atomic
+		/* atomic */
 		if (crtc->primary->state) {
 			fb = crtc->primary->state->fb;
 			x = crtc->primary->state->crtc_x;
@@ -753,7 +761,7 @@ static void disp_work(struct work_struct *work)
 			x = y = 0;
 		}
 	} else {
-		//  legacy
+		/* legacy */
 		fb = crtc->primary->fb;
 		x = crtc->x;
 		y = crtc->y;
@@ -776,8 +784,8 @@ static void disp_work(struct work_struct *work)
 
 	array_mode = LOONGGPU_TILING_GET(tiling_flags, ARRAY_MODE);
 
-	/* The width of FB is used to calculate the DMA length when
-		* the screen is rotated */
+	/* The framebuffer width feeds the DMA length when the screen is
+	 * rotated. */
 	mutex_lock(&crtc->dev->mode_config.fb_lock);
 	drm_for_each_fb(drm_fb, crtc->dev) {
 		struct loonggpu_framebuffer *afb = to_loonggpu_framebuffer(drm_fb);
@@ -794,8 +802,8 @@ static void disp_work(struct work_struct *work)
 	}
 	mutex_unlock(&crtc->dev->mode_config.fb_lock);
 
-	/* x is used to calculate the DMA length when the dual screen
-		* is arranged horizontally */
+	/* x feeds the DMA length when the two screens are arranged
+	 * horizontally. */
 	if (x != 0 && array_mode == 0) {
 		if (!(x % 64) && align >= 64) {
 			align = 64;
@@ -817,7 +825,13 @@ static void disp_work(struct work_struct *work)
 
 	r = bpipe_map_vram_buffer(bo, 0, lfb->base.obj[0]->size, 0, ring, &sbo.addr);
 	if (r) {
-		DRM_ERROR("%s : bpipe_map_vram_buffer src error\r\n", __FUNCTION__);
+		/*
+		 * An address that could not be mapped is not an address the
+		 * engine may read, so the copy is skipped.
+		 */
+		DRM_ERROR("%s : the source buffer cannot be mapped (%d); skipping this frame\r\n",
+			  __FUNCTION__, r);
+		goto out_clear_status;
 	}
 
 	dbox.x1 = 0;
@@ -832,7 +846,9 @@ static void disp_work(struct work_struct *work)
 
 	r = bpipe_map_vram_buffer(disp_bo->handle, 0, disp_bo->size, 1, ring, &dbo.addr);
 	if (r) {
-		DRM_ERROR("%s : bpipe_map_vram_buffer dst error\r\n", __FUNCTION__);
+		DRM_ERROR("%s : the destination buffer cannot be mapped (%d); skipping this frame\r\n",
+			  __FUNCTION__, r);
+		goto out_clear_status;
 	}
 
 	switch (array_mode) {
@@ -851,9 +867,25 @@ static void disp_work(struct work_struct *work)
 		break;
 	}
 
-	r = bpipe_draw_cs_copy(ring, &sbox, &dbox, &sbo, &dbo);
+	/*
+	 * Submit with the objects held: the ticket takes its references before
+	 * the job is handed over, so a teardown elsewhere cannot free either
+	 * buffer while the engine may still write it, and it releases them only
+	 * for an answer that proves the engine is done.
+	 */
+	bpipe_copy_ticket_begin(&ticket, bo, 0, disp_bo->handle, 0);
+	r = bpipe_draw_cs_copy_ticket(ring, &sbox, &dbox, &sbo, &dbo, &ticket);
+	bpipe_copy_ticket_end(&ticket);
 	if (r) {
-		DRM_ERROR("%s : bpipe_draw_cs_copy error\r\n", __FUNCTION__);
+		/*
+		 * The plane keeps its previous content: publishing a destination
+		 * the copy did not fill (or may still be filling) is worse than one
+		 * frame that did not update, and the next vertical blank re-queues
+		 * this work.
+		 */
+		DRM_ERROR("%s : the copy did not complete (%d); the plane keeps its previous content\r\n",
+			  __FUNCTION__, r);
+		goto out_clear_status;
 	}
 
 	plane.type = DC_PLANE_PRIMARY;
@@ -862,11 +894,16 @@ static void disp_work(struct work_struct *work)
 
 	dc_submit_plane_update(adev->dc, lcrtc->crtc_id, &plane);
 
+out_clear_status:
+	/*
+	 * Every exit path has to clear this: the vertical-blank handler queues
+	 * this work only while the status is 0, so leaving it set would stop
+	 * the display from ever updating again - a frozen screen in place of
+	 * one stale frame.
+	 */
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	lcrtc->disp_work_status = 0;
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-
-	return;
 }
 
 static const struct drm_crtc_funcs loonggpu_dc_crtc_funcs = {

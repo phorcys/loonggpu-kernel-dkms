@@ -75,7 +75,7 @@ enum irq_type {
 };
 
 #define DC_VALID_IRQ_SRC_NUM(src) \
-	((src) <= DC_IRQ_SOURCES_NUMBER && (src) > DC_IRQ_SOURCE_INVALID)
+	((src) < DC_IRQ_SOURCES_NUMBER && (src) > DC_IRQ_SOURCE_INVALID)
 
 enum dc_interrupt_context {
 	INTERRUPT_LOW_IRQ_CONTEXT = 0,

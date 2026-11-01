@@ -797,8 +797,11 @@ static bool vbios_create_ext_encoder_resource(struct loonggpu_vbios *vbios, void
 	ext_encoder_resource->base.type = LOONGGPU_RESOURCE_EXT_ENCODER;
 
 	ext_encoder_resource->data_checksum = vb_ext_encoder->data_checksum;
-	ext_encoder_resource->data_size = vb_ext_encoder->data_size;
-	memcpy(ext_encoder_resource->data, vb_ext_encoder->data, vb_ext_encoder->data_size);
+	ext_encoder_resource->data_size =
+		min_t(u32, vb_ext_encoder->data_size,
+		      sizeof(ext_encoder_resource->data));
+	memcpy(ext_encoder_resource->data, vb_ext_encoder->data,
+	       ext_encoder_resource->data_size);
 
 	list_add_tail(&ext_encoder_resource->base.node, &vbios->resource_list);
 
@@ -834,7 +837,11 @@ static bool vbios_create_panel_resource(struct loonggpu_vbios *vbios, void *data
 	panel_resource->max_hdisplay = vb_panel.max_hdisplay;
 	panel_resource->max_vdisplay = vb_panel.max_vdisplay;
 
-	for (index = 0; index < vb_panel.count; index++) {
+	for (index = 0;
+	     index < vb_panel.count &&
+	     index < ARRAY_SIZE(vb_panel.timing) &&
+	     index < ARRAY_SIZE(panel_resource->timing);
+	     index++) {
 		panel_resource->timing[index].vrefresh = vb_panel.timing[index].vrefresh;
 		panel_resource->timing[index].hdisplay = vb_panel.timing[index].hdisplay;
 		panel_resource->timing[index].vdisplay = vb_panel.timing[index].vdisplay;
@@ -1445,9 +1452,13 @@ static bool dc_vbios_default(struct loonggpu_vbios *vbios)
 	DRM_INFO("Add vbios default!!\n");
 
 	header = kvmalloc(sizeof(*header), GFP_KERNEL);
-	memcpy(header->oem_product, "LS9A1000", 32);
-	memcpy(header->oem_vendor, "LOONGGPU", 32);
-	memcpy(header->name, "Loongson-VBIOS", 16);
+	if (!header)
+		return false;
+	memset(header, 0, sizeof(*header));
+	memcpy(header->oem_product, "LS9A1000", sizeof("LS9A1000") - 1);
+	memcpy(header->oem_vendor, "LOONGGPU", sizeof("LOONGGPU") - 1);
+	memcpy(header->name, LOONGSON_VBIOS_TITLE,
+	       sizeof(LOONGSON_VBIOS_TITLE) - 1);
 	header->base.type = LOONGGPU_RESOURCE_HEADER;
 	header->links = 1;
 	header->max_planes = 4;
