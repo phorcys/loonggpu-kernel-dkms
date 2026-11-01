@@ -161,8 +161,29 @@ __lg_dma_resv_make_exclusive(lg_dma_resv_t *obj)
 	unsigned int count;
 	int r;
 
+	/*
+	 * This conversion belongs to the pre-usage dma_resv model, which no longer
+	 * builds here (see the guard in loonggpu_dma_resv_helper.h).  On the
+	 * supported model lg_dma_resv_get_list() returns NULL and this returns
+	 * immediately, which is correct rather than an oversight: fences carry a
+	 * usage tag in one array, the access gate lives on the WRITE side
+	 * (loonggpu_bo_fence()), and adding a fence appends instead of replacing
+	 * the "exclusive" slot - so there is no single fence a foreign importer
+	 * could mistake for the only one, and no way for a later fence to cover
+	 * the gate.
+	 *
+	 * Re-enabling it would have to reserve a slot first, and one slot is
+	 * enough for both branches below because the multi-fence case is
+	 * collapsed into a single dma_fence_array: dma_resv_add_fence() cannot
+	 * fail, so appending a fence to a full array is a slot-budget bug, not an
+	 * allocation failure.
+	 */
 	if (!lg_dma_resv_get_list(obj)) /* no shared fences to convert */
 		return 0;
+
+	r = lg_dma_resv_reserve_shared(obj, 1);
+	if (r)
+		return r;
 
 	r = lg_dma_resv_get_fences_rcu(obj, NULL, &count, &fences, 0);
 	if (r)
@@ -228,12 +249,10 @@ static int loonggpu_gem_map_attach(struct dma_buf *dma_buf,
 
 	if (attach->dev->driver != adev->dev->driver) {
 		/*
-		 * We only create shared fences for internal use, but importers
-		 * of the dmabuf rely on exclusive fences for implicitly
-		 * tracking write hazards. As any of the current fences may
-		 * correspond to a write, we need to convert all existing
-		 * fences on the reservation object into a single exclusive
-		 * fence.
+		 * Internal users only ever add shared fences, but an importer of
+		 * the dmabuf relies on an exclusive fence to track write hazards.
+		 * Any of the current fences may correspond to a write, so all of
+		 * them are collapsed into a single exclusive fence.
 		 */
 		r = __lg_dma_resv_make_exclusive(resv);
 		if (r)
@@ -392,8 +411,9 @@ struct drm_gem_object *loonggpu_gem_prime_import(struct drm_device *dev,
 		obj = dma_buf->priv;
 		if (obj->dev == dev) {
 			/*
-			 * Importing dmabuf exported from out own gem increases
-			 * refcount on gem itself instead of f_count of dmabuf.
+			 * A dmabuf exported from this driver is imported by
+			 * taking a reference on the GEM object, not on the
+			 * dmabuf's file.
 			 */
 			drm_gem_object_get(obj);
 			return obj;

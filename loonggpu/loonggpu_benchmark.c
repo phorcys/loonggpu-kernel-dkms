@@ -5,6 +5,7 @@
 #define LOONGGPU_BENCHMARK_COMMON_MODES_N 17
 
 static int loonggpu_benchmark_do_move(struct loonggpu_device *adev, unsigned size,
+				    struct loonggpu_bo *src, struct loonggpu_bo *dst,
 				    uint64_t saddr, uint64_t daddr, int n)
 {
 	unsigned long start_jiffies;
@@ -15,14 +16,32 @@ static int loonggpu_benchmark_do_move(struct loonggpu_device *adev, unsigned siz
 	start_jiffies = jiffies;
 	for (i = 0; i < n; i++) {
 		struct loonggpu_ring *ring = adev->mman.buffer_funcs_ring;
-		r = loonggpu_copy_buffer(ring, saddr, daddr, size, NULL, &fence,
-				       false, false);
+		/* These are private benchmark objects. Reserve only through publish;
+		 * GPU waits below must not hold either reservation. */
+		r = loonggpu_bo_reserve(src, true);
 		if (r)
 			goto exit_do_move;
-		r = dma_fence_wait(fence, false);
+		r = loonggpu_bo_reserve(dst, true);
+		if (r) {
+			loonggpu_bo_unreserve(src);
+			goto exit_do_move;
+		}
+		r = loonggpu_copy_buffer(ring, src, dst, saddr, daddr, size, NULL, &fence,
+				       false, false);
+		loonggpu_bo_unreserve(dst);
+		loonggpu_bo_unreserve(src);
 		if (r)
+			goto exit_do_move;
+		r = dma_fence_wait_timeout(fence, false, msecs_to_jiffies(5000));
+		if (r <= 0) {
+			r = r ?: -ETIME;
+			goto exit_do_move;
+		}
+		r = dma_fence_get_status(fence);
+		if (r < 0)
 			goto exit_do_move;
 		dma_fence_put(fence);
+		fence = NULL;
 	}
 	end_jiffies = jiffies;
 	r = jiffies_to_msecs(end_jiffies - start_jiffies);
@@ -92,7 +111,7 @@ static void loonggpu_benchmark_move(struct loonggpu_device *adev, unsigned size,
 		goto out_cleanup;
 	r = loonggpu_bo_pin(dobj, ddomain);
 	if (r) {
-		loonggpu_bo_unreserve(sobj);
+		loonggpu_bo_unreserve(dobj);
 		goto out_cleanup;
 	}
 	r = loonggpu_ttm_alloc_gart(&dobj->tbo);
@@ -103,7 +122,7 @@ static void loonggpu_benchmark_move(struct loonggpu_device *adev, unsigned size,
 	daddr = loonggpu_bo_gpu_offset(dobj);
 
 	if (adev->mman.buffer_funcs) {
-		time = loonggpu_benchmark_do_move(adev, size, saddr, daddr, n);
+		time = loonggpu_benchmark_do_move(adev, size, sobj, dobj, saddr, daddr, n);
 		if (time < 0)
 			goto out_cleanup;
 		if (time > 0)

@@ -37,9 +37,7 @@
 #include <drm/ttm/ttm_module.h>
 #endif
 
-/**TODO
- *Need fixed this, mmap ops had access handler.
-**/
+/* MM index/data window of the VRAM access path. */
 #define mmMM_INDEX         0x0
 #define mmMM_INDEX_HI      0x6
 #define mmMM_DATA          0x1
@@ -357,7 +355,8 @@ int loonggpu_ttm_copy_mem_to_mem(struct loonggpu_device *adev,
                 if (r)
                         goto error;
 
-		r = loonggpu_copy_buffer(ring, from, to, cur_size,
+		r = loonggpu_copy_buffer(ring, ttm_to_loonggpu_bo(src->bo),
+				       ttm_to_loonggpu_bo(dst->bo), from, to, cur_size,
 				       resv, &next, false, true);
 		if (r)
 			goto error;
@@ -401,7 +400,8 @@ int loonggpu_ttm_copy_mem_to_mem(struct loonggpu_device *adev,
 				goto error;
 			to += dst_page_offset;
 		}
-		r = loonggpu_copy_buffer(ring, from, to, cur_size,
+		r = loonggpu_copy_buffer(ring, ttm_to_loonggpu_bo(src->bo),
+			ttm_to_loonggpu_bo(dst->bo), from, to, cur_size,
 			resv, &next, false, true);
 		if (r)
 			goto error;
@@ -529,7 +529,8 @@ static int loonggpu_bo_move(struct ttm_buffer_object *bo, bool evict,
 
 		loonggpu_ttm_backend_unbind(bo->bdev, bo->ttm);
 		loonggpu_move_null(bo, new_mem);
-		goto out; // XXX this is not in LG110, maybe a mistake
+		/* FIXME: whether the unbind alone is enough here is unverified. */
+		goto out;
 	}
 
 	if (old_mem->mem_type == LOONGGPU_PL_DOORBELL ||
@@ -695,7 +696,7 @@ static unsigned long loonggpu_ttm_io_mem_pfn(struct ttm_buffer_object *bo,
 	}
 	#else
 	if (bo->mem.mem_type == LOONGGPU_PL_DOORBELL)
-		return ((uint64_t)(adev->doorbell.base + 
+		return ((uint64_t)(adev->doorbell.base +
 			(bo->mem.start << PAGE_SHIFT))) >> PAGE_SHIFT;
 	#endif
 	mm = loonggpu_find_mm_node(lg_tbo_to_mem(bo), &offset);
@@ -746,7 +747,7 @@ int loonggpu_ttm_tt_get_user_pages(struct ttm_tt *ttm, struct page **pages)
 
 	if (gtt->userflags & LOONGGPU_GEM_USERPTR_ANONONLY) {
 		/*
-		 * check that we only use anonymous memory to prevent problems
+		 * check that only anonymous memory is used, to prevent problems
 		 * with writeback
 		 */
 		unsigned long end = gtt->userptr + ttm->num_pages * PAGE_SIZE;
@@ -893,7 +894,7 @@ static void loonggpu_ttm_tt_unpin_userptr(lg_ttm_device_t *bdev, struct ttm_tt *
 	enum dma_data_direction direction = write ?
 		DMA_BIDIRECTIONAL : DMA_TO_DEVICE;
 
-	/* double check that we don't free the table twice */
+	/* Guard against freeing the table twice. */
 	if (!ttm->sg->sgl)
 		return;
 
@@ -1419,8 +1420,8 @@ uint64_t loonggpu_ttm_tt_pte_flags(struct loonggpu_device *adev, struct ttm_tt *
 }
 
 /**
- * loonggpu_ttm_bo_eviction_valuable - Check to see if we can evict a buffer
- * object.
+ * loonggpu_ttm_bo_eviction_valuable - Decide whether a buffer object may be
+ * evicted.
  *
  * Return true if eviction is sensible. Called by ttm_mem_evict_first() on
  * behalf of ttm_bo_mem_force_space() which tries to evict buffer objects until
@@ -1669,6 +1670,53 @@ error_create:
 }
 
 /**
+ * loonggpu_ttm_log_visibility_facts - record what this platform can be asked
+ *
+ * The CPU/GPU visibility contract is decided elsewhere, but it rests on
+ * platform facts that only the kernel can see, so print them once at boot:
+ *
+ *   arch_can_wc_memory  - whether the architecture offers a write-combined
+ *                         mapping at all.  On LoongArch it is false, and the
+ *                         kernel says why: WUC is outside the cache-coherence
+ *                         mechanism and may only be used for write-only
+ *                         regions.  The GEM flag is masked off accordingly, so
+ *                         a client asking for USWC does not get it by asking.
+ *   device_dma_coherent - the dma-coherent attribute of this device, which is
+ *                         the platform's statement that the CPU cache is kept
+ *                         coherent for its DMA.  It cannot be read from
+ *                         userspace, and neither a comment nor an architecture
+ *                         name is evidence, which is why it is printed here.
+ *   vram/gtt_caching    - the TTM caching each manager actually installs for a
+ *                         CPU mapping (VRAM is iomem and uncached here).
+ *
+ * Nothing branches on any of it: whether a write by one side becomes visible to
+ * the other without cache maintenance, in all four directions, is a behavioural
+ * question that this record cannot answer.
+ */
+static void loonggpu_ttm_log_visibility_facts(struct loonggpu_device *adev)
+{
+	/*
+	 * Whether this kernel even has a per-device coherence attribute to ask.
+	 * struct device has one only under CONFIG_ARCH_HAS_SYNC_DMA_FOR_*, and
+	 * LoongArch does not set those: the coherence there is architectural,
+	 * with no per-device sync hook and no attribute a driver can read.
+	 * Reporting the absence is the point - a platform whose attribute cannot
+	 * be read has an unproven contract, not a proven-coherent one.
+	 */
+	bool coherence_attr = IS_ENABLED(CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE) ||
+			      IS_ENABLED(CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU) ||
+			      IS_ENABLED(CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU_ALL);
+
+	dev_info(adev->dev,
+		 "visibility facts: arch_can_wc_memory=%d per_device_coherence_attr=%d vram_iomem=%d visible_vram=%lluM real_vram=%lluM\n",
+		 drm_arch_can_wc_memory() ? 1 : 0,
+		 coherence_attr ? 1 : 0,
+		 adev->mman.aper_base_kaddr ? 1 : 0,
+		 (unsigned long long)(adev->gmc.visible_vram_size >> 20),
+		 (unsigned long long)(adev->gmc.real_vram_size >> 20));
+}
+
+/**
  * loonggpu_ttm_init - Init the memory management (ttm) as well as various
  * gtt/vram related fields.
  *
@@ -1701,7 +1749,7 @@ int loonggpu_ttm_init(struct loonggpu_device *adev)
 	}
 	adev->mman.initialized = true;
 
-	/* We opt to avoid OOM on system pages allocations */
+	/* Avoid OOM on system page allocations. */
 	lg_bdev_set_no_retry(&adev->mman.bdev, true);
 
 	/* Initialize VRAM pool with all of VRAM divided into pages */
@@ -1772,8 +1820,8 @@ int loonggpu_ttm_init(struct loonggpu_device *adev)
 		}
 	}
 
-	/* Compute GTT size, either bsaed on 3/4th the size of RAM size
-	 * or whatever the user passed on module init */
+	/* Compute GTT size, either based on 3/4 of RAM size or on whatever the
+	 * user passed on module init. */
 	if (loonggpu_gtt_size == -1) {
 		struct sysinfo si;
 
@@ -1796,6 +1844,8 @@ int loonggpu_ttm_init(struct loonggpu_device *adev)
 	}
 	DRM_INFO("loonggpu: %uM of GTT memory ready.\n",
 		 (unsigned)(gtt_size / (1024 * 1024)));
+
+	loonggpu_ttm_log_visibility_facts(adev);
 
 	/* Register debugfs entries for loonggpu_ttm */
 	r = loonggpu_ttm_debugfs_init(adev);
@@ -1849,7 +1899,7 @@ void loonggpu_ttm_fini(struct loonggpu_device *adev)
  * loonggpu_ttm_set_buffer_funcs_status - enable/disable use of buffer functions
  *
  * @adev: loonggpu_device pointer
- * @enable: true when we can use buffer functions.
+ * @enable: true when buffer functions may be used.
  *
  * Enable/disable use of buffer functions during suspend/resume. This should
  * only be called at bootup or when userspace isn't running.
@@ -1989,7 +2039,9 @@ error_free:
 	return r;
 }
 
-int loonggpu_copy_buffer(struct loonggpu_ring *ring, uint64_t src_offset,
+int loonggpu_copy_buffer(struct loonggpu_ring *ring,
+		       struct loonggpu_bo *src_bo, struct loonggpu_bo *dst_bo,
+		       uint64_t src_offset,
 		       uint64_t dst_offset, uint32_t byte_count,
 		       lg_dma_resv_t *resv, struct dma_fence **fence,
 		       bool direct_submit, bool vm_needs_flush)
@@ -2002,6 +2054,9 @@ int loonggpu_copy_buffer(struct loonggpu_ring *ring, uint64_t src_offset,
 	unsigned i;
 	int r;
 
+	if (!src_bo || !dst_bo || !byte_count || !fence)
+		return -EINVAL;
+	*fence = NULL;
 	if (direct_submit && !ring->ready) {
 		DRM_ERROR("Trying to move memory with ring turned off.\n");
 		return -EINVAL;
@@ -2018,6 +2073,12 @@ int loonggpu_copy_buffer(struct loonggpu_ring *ring, uint64_t src_offset,
 	r = loonggpu_job_alloc_with_ib(adev, num_dw * 4, &job);
 	if (r)
 		return r;
+	r = loonggpu_job_resources_add_reserved_bo(job, src_bo);
+	if (r)
+		goto error_free;
+	r = loonggpu_job_resources_add_reserved_bo(job, dst_bo);
+	if (r)
+		goto error_free;
 
 	job->vm_needs_flush = vm_needs_flush;
 	if (resv) {
@@ -2139,6 +2200,9 @@ int loonggpu_fill_buffer(struct loonggpu_bo *bo,
 
 	loonggpu_ring_pad_ib(ring, &job->ibs[0]);
 	WARN_ON(job->ibs[0].length_dw > num_dw);
+	r = loonggpu_job_resources_add_reserved_bo(job, bo);
+	if (r)
+		goto error_free;
 	r = loonggpu_job_submit(job, &adev->mman.entity,
 			      LOONGGPU_FENCE_OWNER_UNDEFINED, fence);
 	if (r)

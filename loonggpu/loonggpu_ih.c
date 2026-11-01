@@ -3,6 +3,17 @@
 #include "loonggpu_ih.h"
 #include "loonggpu_irq.h"
 #include "loonggpu_lgkcd.h"
+#include "loonggpu_cpipe.h"
+
+/*
+ * Raw interrupt-vector tracing.  Off by default: the prints live in the
+ * interrupt path, and an unconditional dev_info there floods the journal and
+ * can stretch IRQ latency enough to time out CP fence waits.  Enable with
+ * loonggpu.ih_trace=1, or through /sys/module/loonggpu/parameters/ih_trace.
+ */
+bool loonggpu_ih_trace;
+module_param_named(ih_trace, loonggpu_ih_trace, bool, 0644);
+MODULE_PARM_DESC(ih_trace, "Log raw IH ring vectors (diagnostic, default 0)");
 
 static u32 lg2xx_ih_get_rptr(struct loonggpu_device *adev);
 
@@ -13,7 +24,7 @@ static void loonggpu_ih_set_interrupt_funcs(struct loonggpu_device *adev);
  *
  * @adev: loonggpu_device pointer
  *
- * Enable the interrupt ring buffer  .
+ * Enable the interrupt ring buffer.
  */
 static void loonggpu_ih_enable_interrupts(struct loonggpu_device *adev)
 {
@@ -25,7 +36,7 @@ static void loonggpu_ih_enable_interrupts(struct loonggpu_device *adev)
  *
  * @adev: loonggpu_device pointer
  *
- * Disable the interrupt ring buffer  .
+ * Disable the interrupt ring buffer.
  */
 static void loonggpu_ih_disable_interrupts(struct loonggpu_device *adev)
 {
@@ -72,8 +83,11 @@ static void lg2xx_wait_hw_int_clear(struct loonggpu_device *adev)
 			break;
 
 		udelay(1);
-		if (count++ > 1000000)
-			DRM_ERROR("%s: timeout waiting for interrupt clear\n", __func__);
+		if (count++ > 1000000) {
+			DRM_ERROR("%s: timeout waiting for interrupt clear\n",
+				  __func__);
+			break;
+		}
 	}
 }
 
@@ -83,9 +97,8 @@ static void lg2xx_wait_hw_int_clear(struct loonggpu_device *adev)
  * @adev: loonggpu_device pointer
  *
  * Allocate a ring buffer for the interrupt controller,
- * enable the RLC, disable interrupts, enable the IH
- * ring buffer and enable it  .
- * Called at device load and reume.
+ * enable the RLC, disable interrupts, enable the IH ring buffer and enable
+ * it.  Called at device load and resume.
  * Returns 0 for success, errors for failure.
  */
 static int loonggpu_ih_irq_init(struct loonggpu_device *adev)
@@ -139,7 +152,7 @@ static int loonggpu_ih_irq_init(struct loonggpu_device *adev)
  *
  * @adev: loonggpu_device pointer
  *
- * Disable interrupts on the hw  .
+ * Disable interrupts on the hw.
  */
 static void loonggpu_ih_irq_disable(struct loonggpu_device *adev)
 {
@@ -222,7 +235,16 @@ static bool lg2xx_ih_func_prescreen_iv(struct loonggpu_device *adev)
 	switch (le32_to_cpu(adev->irq.ih.ring[ring_index]) & 0xff) {
 	case LOONGGPU_LG200_SRCID_MMU_PAGE_FAULT:
 	case LOONGGPU_LG200_SRCID_MMU_PORT_FAULT:
-		pasid = le32_to_cpu(adev->irq.ih.ring[ring_index + 2]) >> 16;
+		/*
+		 * On LG2xx the pasid lives in dw[0][8:24] (see
+		 * lg2xx_ih_func_decode_iv below); dw[2] is src_data[0], the
+		 * fault address.  Taking the LG100 position here feeds the
+		 * fault-credit logic a garbage pasid, and a fault IV is then
+		 * dropped whenever that value collides with a VM whose credit
+		 * is exhausted - before the decoder, so nothing is logged.
+		 */
+		pasid = (le32_to_cpu(adev->irq.ih.ring[ring_index]) >> 8) &
+			0xffff;
 		if (!pasid || loonggpu_vm_pasid_fault_credit(adev, pasid))
 			return true;
 		break;
@@ -272,19 +294,39 @@ static void lg2xx_ih_func_decode_iv(struct loonggpu_device *adev,
 	dw[2] = le32_to_cpu(adev->irq.ih.ring[ring_index + 2]);
 	dw[3] = le32_to_cpu(adev->irq.ih.ring[ring_index + 3]);
 
-	DRM_DEBUG("ih_func_decode_iv dw0 %x dw1 %x dw2 %x dw3 %x \n", dw[0], dw[1], dw[2], dw[3]);
+	/* Raw 16-byte IV layout; every IV consumes four u32 at rptr.  This
+	 * runs in the interrupt path, so it is gated by the loonggpu.ih_trace
+	 * parameter and rate limited: an unconditional dev_info here floods
+	 * the journal and can stretch IRQ latency far enough to time out CP
+	 * fence waits. */
+	if (loonggpu_ih_trace)
+		dev_info_ratelimited(adev->dev,
+			 "IHRAW idx=%u dw0=%08x dw1=%08x dw2=%08x dw3=%08x\n",
+			 ring_index, dw[0], dw[1], dw[2], dw[3]);
 
 	entry->client_id = LOONGGPU_IH_CLIENTID_LEGACY;
-	entry->src_id = dw[0] & 0xff;          // 0 - 7
-	entry->pasid = (dw[0] >> 8) & 0xffff;  // 8 - 23
-	                                       // 24 - 27 reversed
-	entry->vmid = (dw[0] >> 28) & 0xf;     // 28 - 31
+	entry->src_id = dw[0] & 0xff;		/* 0 - 7 */
+	entry->pasid = (dw[0] >> 8) & 0xffff;	/* 8 - 23 */
+						/* 24 - 27 reserved */
+	entry->vmid = (dw[0] >> 28) & 0xf;	/* 28 - 31 */
 
 	/* dw[1] : Hardware restrictions are not available */
 
 	entry->src_data[0] = dw[2];
 	entry->src_data[1] = dw[3];
 	entry->ring_id = 0;
+
+	/*
+	 * Keep the two words this decoder would otherwise throw away: dw[1] is
+	 * the one word of the 16-byte IV that is undocumented and never read,
+	 * and dw[0] is the raw header (src_id/pasid/vmid).  A fault vector
+	 * decoded through dw[2]/dw[3] alone cannot tell a bad header from a bad
+	 * payload, so the complete vector is preserved.  Both slots are free:
+	 * only the ftrace encoder and the DC IRQ decoder read src_data[2]/[3],
+	 * and the latter fills them from its own decoder.
+	 */
+	entry->src_data[2] = dw[1];
+	entry->src_data[3] = dw[0];
 
 	adev->irq.ih.rptr += 4;
 }
@@ -310,13 +352,13 @@ static int loonggpu_ih_early_init(void *handle)
 
 static int loonggpu_ih_sw_init(void *handle)
 {
-	int r;
+	int r = -EINVAL;
 	struct loonggpu_device *adev = (struct loonggpu_device *)handle;
 
 	if (adev->family_type == CHIP_LG100)
 		r = loonggpu_ih_ring_init(adev, 4 * 1024, true);
 	else if (adev->family_type == CHIP_LG200 ||
-		 adev->family_type == CHIP_LG210) 
+		 adev->family_type == CHIP_LG210)
 		r = loonggpu_ih_ring_init(adev, 8 * 4096, true);
 	else
 		DRM_ERROR("%s Illegal Family type %d\n", __FUNCTION__, adev->family_type);
@@ -585,7 +627,7 @@ int loonggpu_ih_wait_on_checkpoint_process_ts(struct loonggpu_device *adev,
  *
  * @adev: loonggpu_device pointer
  *
- * Interrupt hander  , walk the IH ring.
+ * Interrupt handler: walks the IH ring.
  * Returns irq process return code.
  */
 int loonggpu_ih_process(struct loonggpu_device *adev)
@@ -613,12 +655,17 @@ restart_ih:
 		return IRQ_NONE;
 
 	DRM_DEBUG("%s: rptr %d, wptr %d\n", __func__, adev->irq.ih.rptr, wptr);
+	if (loonggpu_ih_trace)
+		dev_info_ratelimited(adev->dev, "IHRW rptr=%u wptr=%u mask=%u\n",
+			 adev->irq.ih.rptr, wptr, adev->irq.ih.ptr_mask);
 
 	/* Order reading of wptr vs. reading of IH ring data */
 	rmb();
 
 	while (adev->irq.ih.rptr != wptr) {
 		u32 ring_index = adev->irq.ih.rptr;
+		bool send_to_kcd = true;
+		bool dispatch_to_drm = true;
 
 		/* Prescreening of high-frequency interrupts */
 		if (!loonggpu_ih_prescreen_iv(adev)) {
@@ -626,16 +673,43 @@ restart_ih:
 			continue;
 		}
 
-		/* Before dispatching irq to IP blocks, send it to lgkcd */
-		loonggpu_lgkcd_interrupt(adev,
-				(const void *) &adev->irq.ih.ring[ring_index]);
-
 		entry.iv_entry = (const uint32_t *)
 			&adev->irq.ih.ring[ring_index];
 		loonggpu_ih_decode_iv(adev, &entry);
 		adev->irq.ih.rptr &= adev->irq.ih.ptr_mask;
 
-		loonggpu_irq_dispatch(adev, &entry);
+		if ((adev->family_type == CHIP_LG200 ||
+		     adev->family_type == CHIP_LG210) &&
+		    entry.src_id == LOONGGPU_LG200_SRCID_CPIPE) {
+			enum loonggpu_cpipe_owner owner;
+
+			/*
+			 * Mirror amdgpu/amdkfd layering: the KGD side does not
+			 * filter IVs by VMID.  KCD is fed every CPIPE IV that
+			 * DRM does not own, and DRM is dispatched whenever KCD
+			 * does not own it; KCD's own ISR then decides what it
+			 * cares about.  Only when DRM has a CPIPE source
+			 * registered does the IV actually reach a handler, so a
+			 * NONE owner is not worth warning about at IRQ rate.
+			 */
+			owner = loonggpu_cpipe_irq_owner(adev, &entry);
+			send_to_kcd = owner != LOONGGPU_CPIPE_OWNER_DRM;
+			dispatch_to_drm = owner != LOONGGPU_CPIPE_OWNER_KCD;
+			/*
+			 * Rate-limited rather than debug-level: an unattributed
+			 * CPIPE IV means ownership failed, which is worth one
+			 * line even at interrupt rate.
+			 */
+			if (owner == LOONGGPU_CPIPE_OWNER_NONE)
+				dev_warn_ratelimited(adev->dev,
+					"unattributed CPIPE IRQ: vmid=%u pasid=%u\n",
+					entry.vmid, entry.pasid);
+		}
+		if (send_to_kcd)
+			loonggpu_lgkcd_interrupt(adev, entry.iv_entry);
+
+		if (dispatch_to_drm)
+			loonggpu_irq_dispatch(adev, &entry);
 	}
 	loonggpu_ih_set_rptr(adev);
 	atomic_set(&adev->irq.ih.lock, 0);

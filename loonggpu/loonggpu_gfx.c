@@ -37,14 +37,14 @@ static int gfx_ring_test_ring(struct loonggpu_ring *ring)
 	tmp = 0xCAFEDEAD;
 	adev->wb.wb[index] = cpu_to_le32(tmp);
 
-	r = loonggpu_ring_alloc(ring, 4);
+	r = loonggpu_ring_alloc(ring, 4, LOONGGPU_EMIT_DIRECT);
 	if (r) {
 		DRM_ERROR("loonggpu: dma failed to lock ring %d (%d).\n", ring->idx, r);
 		loonggpu_device_wb_free(adev, index);
 		return r;
 	}
 
-	if (adev->family_type == CHIP_LG100) 
+	if (adev->family_type == CHIP_LG100)
 		loonggpu_ring_write(ring, GSPKT(GSPKT_WRITE, 3) | WRITE_DST_SEL(1) | WRITE_WAIT);
 	else if (adev->family_type == CHIP_LG200 || adev->family_type == CHIP_LG210)
 		loonggpu_ring_write(ring, LG2XX_SCMD32(LG2XX_SCMD32_OP_WB32, 0));
@@ -54,7 +54,11 @@ static int gfx_ring_test_ring(struct loonggpu_ring *ring)
 	loonggpu_ring_write(ring, lower_32_bits(gpu_addr));
 	loonggpu_ring_write(ring, upper_32_bits(gpu_addr));
 	loonggpu_ring_write(ring, 0xDEADBEEF);
-	loonggpu_ring_commit(ring);
+	r = loonggpu_ring_commit(ring);
+	if (r) {
+		loonggpu_device_wb_free(adev, index);
+		return r;
+	}
 
 	for (i = 0; i < adev->usec_timeout; i++) {
 		tmp = le32_to_cpu(adev->wb.wb[index]);
@@ -95,13 +99,13 @@ static int gfx_ring_test_ib(struct loonggpu_ring *ring, long timeout)
 	gpu_addr = adev->wb.gpu_addr + (index * 4);
 	adev->wb.wb[index] = cpu_to_le32(0xCAFEDEAD);
 	memset(&ib, 0, sizeof(ib));
-	r = loonggpu_ib_get(adev, NULL, 16, &ib);
+	r = loonggpu_ib_get_for_test(adev, 16, &ib);
 	if (r) {
 		DRM_ERROR("loonggpu: failed to get ib (%ld).\n", r);
 		goto err1;
 	}
 
-	if (adev->family_type == CHIP_LG100) 
+	if (adev->family_type == CHIP_LG100)
 		ib.ptr[0] = GSPKT(GSPKT_WRITE, 3) | WRITE_DST_SEL(1) | WRITE_WAIT;
 	else if (adev->family_type == CHIP_LG200 || adev->family_type == CHIP_LG210)
 		ib.ptr[0] = LG2XX_SCMD32(LG2XX_SCMD32_OP_WB32, 0);
@@ -119,6 +123,28 @@ static int gfx_ring_test_ib(struct loonggpu_ring *ring, long timeout)
 
 	r = dma_fence_wait_timeout(f, false, timeout);
 	if (r == 0) {
+		/*
+		 * One line that separates the three ways this can time out:
+		 * the hardware rptr against the software wptr says whether the
+		 * CP consumed the submission at all, the writeback slot says
+		 * whether the IB executed independently of the fence, and
+		 * last_seq against sync_seq and the raw fence word separates
+		 * the fence machinery from the memory read behind it.
+		 */
+		dev_err(adev->dev,
+			"gfx: IB test timeout state: hw_rptr=0x%08x sw_wptr=0x%08x hw_wptr=0x%08x wb=0x%08x fence_last_seq=%u fence_sync_seq=%u fence_read=%u IP_STATE=0x%08x STATUS=0x%08x EC_CTRL=0x%08x FW_VER=0x%08x\n",
+			RREG32(LOONGGPU_LG2XX_GPIPE_CB_RPTR_OFFSET),
+			lower_32_bits(ring->wptr),
+			RREG32(LOONGGPU_LG2XX_GPIPE_CB_WPTR_OFFSET),
+			adev->wb.wb[index],
+			atomic_read(&ring->fence_drv.last_seq),
+			ring->fence_drv.sync_seq,
+			ring->fence_drv.cpu_addr ?
+				le32_to_cpu(*ring->fence_drv.cpu_addr) : 0,
+			RREG32(LOONGGPU_LG2XX_IP_STATE),
+			RREG32(LOONGGPU_LG2XX_STATUS),
+			RREG32(LOONGGPU_EC_CTRL),
+			RREG32(LOONGGPU_LG2XX_FW_VERSION_OFFSET));
 		DRM_ERROR("loonggpu: IB test timed out.\n");
 		r = -ETIMEDOUT;
 		goto err2;
@@ -130,6 +156,18 @@ static int gfx_ring_test_ib(struct loonggpu_ring *ring, long timeout)
 	tmp = adev->wb.wb[index];
 	if (tmp == 0xDEADBEEF) {
 		DRM_DEBUG("ib test on ring %d succeeded\n", ring->idx);
+		/*
+		 * The same register set on a passing test, so one log holds
+		 * both the healthy baseline and the wedged state, and the
+		 * difference between them shows which register latched.
+		 */
+		dev_info(adev->dev,
+			 "gfx: IB test ok state: hw_rptr=0x%08x IP_STATE=0x%08x STATUS=0x%08x EC_CTRL=0x%08x FW_VER=0x%08x\n",
+			 RREG32(LOONGGPU_LG2XX_GPIPE_CB_RPTR_OFFSET),
+			 RREG32(LOONGGPU_LG2XX_IP_STATE),
+			 RREG32(LOONGGPU_LG2XX_STATUS),
+			 RREG32(LOONGGPU_EC_CTRL),
+			 RREG32(LOONGGPU_LG2XX_FW_VERSION_OFFSET));
 		r = 0;
 	} else {
 		DRM_ERROR("ib test on ring %d failed\n", ring->idx);
@@ -165,13 +203,13 @@ static int gfx_ring_test_tl_ib(struct loonggpu_ring *ring, long timeout)
        gpu_addr = adev->wb.gpu_addr + (index * 4);
        adev->wb.wb[index] = cpu_to_le32(0xCAFEDEAD);
        memset(&ib0, 0, sizeof(ib0));
-       r = loonggpu_ib_get(adev, NULL, 16, &ib0);
+       r = loonggpu_ib_get_for_test(adev, 16, &ib0);
        if (r) {
                DRM_ERROR("loonggpu: failed to get ib0 (%ld).\n", r);
                goto err1;
        }
 
-       if (adev->family_type == CHIP_LG100) 
+       if (adev->family_type == CHIP_LG100)
                ib0.ptr[0] = GSPKT(GSPKT_WRITE, 3) | WRITE_DST_SEL(1) | WRITE_WAIT;
        else if (adev->family_type == CHIP_LG200 || adev->family_type == CHIP_LG210)
                ib0.ptr[0] = LG2XX_SCMD32(LG2XX_SCMD32_OP_WB32, 0);
@@ -184,7 +222,7 @@ static int gfx_ring_test_tl_ib(struct loonggpu_ring *ring, long timeout)
        ib0.length_dw = 4;
 
        memset(&ib1, 0, sizeof(ib1));
-       r = loonggpu_ib_get(adev, NULL, 64, &ib1);
+       r = loonggpu_ib_get_for_test(adev, 64, &ib1);
        if (r) {
                DRM_ERROR("loonggpu: failed to get ib1 (%ld).\n", r);
                goto err1;
@@ -411,6 +449,21 @@ static int gfx_sw_init(void *handle)
 			return r;
 	}
 
+	/* VMID/PASID maintenance is a scheduler job on the normal GFX executor;
+	 * no runtime path may write this ring directly while holding userq_lock. */
+	if (adev->gfx.num_gfx_rings) {
+		struct drm_gpu_scheduler *sched = &adev->gfx.gfx_ring[0].sched;
+		struct drm_sched_rq *rq = lg_sched_to_sched_rq(
+			sched, DRM_SCHED_PRIORITY_KERNEL);
+
+		r = lg_drm_sched_entity_init(&adev->gfx.maintenance_entity,
+					     DRM_SCHED_PRIORITY_KERNEL,
+					     &sched, 1, &rq, 1, NULL);
+		if (r)
+			return r;
+		adev->gfx.maintenance_entity_ready = true;
+	}
+
 	adev->gfx.ce_ram_size = 0x8000;
 
 	r = gfx_gpu_early_init(adev);
@@ -424,6 +477,11 @@ static int gfx_sw_fini(void *handle)
 {
 	int i;
 	struct loonggpu_device *adev = (struct loonggpu_device *)handle;
+
+	if (adev->gfx.maintenance_entity_ready) {
+		drm_sched_entity_destroy(&adev->gfx.maintenance_entity);
+		adev->gfx.maintenance_entity_ready = false;
+	}
 
 	for (i = 0; i < adev->gfx.num_gfx_rings; i++)
 		loonggpu_ring_fini(&adev->gfx.gfx_ring[i]);
@@ -495,7 +553,7 @@ static int gfx_cp_gfx_resume(struct loonggpu_device *adev)
 		break;
 	case CHIP_LG200:
 	case CHIP_LG210:
-		loonggpu_cmd_exec(adev, LG2XX_ICMD32(LG2XX_ICMD32_MOP_SYNC, 
+		loonggpu_cmd_exec(adev, LG2XX_ICMD32(LG2XX_ICMD32_MOP_SYNC,
 			LG2XX_ICMD32_SOP_SYNC_CSYNC), 1, ~1);
 		gfx_cb_wptr_offset = LOONGGPU_LG2XX_GPIPE_CB_WPTR_OFFSET;
 		gfx_cb_rptr_offset = LOONGGPU_LG2XX_GPIPE_CB_RPTR_OFFSET;
@@ -505,17 +563,12 @@ static int gfx_cp_gfx_resume(struct loonggpu_device *adev)
 		break;
 	}
 
-	/* Set ring buffer size */
 	ring = &adev->gfx.gfx_ring[0];
 
-	/* clear the ring */
+	/* Clear the ring and reset both pointers before re-arming the engine. */
 	loonggpu_ring_clear_ring(ring);
-
-	/* Initialize the ring buffer's read and write pointers */
 	ring->wptr = 0;
 	WREG32(gfx_cb_wptr_offset, lower_32_bits(ring->wptr));
-
-	/* set the RPTR */
 	WREG32(gfx_cb_rptr_offset, 0);
 
 	mdelay(1);
@@ -524,14 +577,51 @@ static int gfx_cp_gfx_resume(struct loonggpu_device *adev)
 		WREG32(LOONGGPU_GFX_CB_BASE_LO_OFFSET, ring->gpu_addr);
 		WREG32(LOONGGPU_GFX_CB_BASE_HI_OFFSET, upper_32_bits(ring->gpu_addr));
 	} else if (adev->family_type == CHIP_LG200 || adev->family_type == CHIP_LG210) {
-		loonggpu_cmd_exec(adev,
+		uint64_t bgq, gqsz;
+
+		/*
+		 * Unbind before binding: the command set has a GPIPE UBGQ
+		 * exactly like the CPIPE's UBCQ.  A CP that still considers the
+		 * queue bound can ignore the re-bind - BGQ and GQSZ then answer
+		 * while the hardware rptr never moves.  A timeout here is logged
+		 * and tolerated, because an unbind of an already-unbound queue
+		 * may legitimately not answer; the BGQ below decides whether the
+		 * ring comes back.
+		 */
+		{
+			u64 ubgq = loonggpu_cmd_exec(adev,
+				LG2XX_ICMD32i(LG2XX_ICMD32_MOP_GPIPE,
+					LG2XX_ICMD32_SOP_GPIPE_UBGQ, 0),
+				lower_32_bits(ring->gpu_addr),
+				upper_32_bits(ring->gpu_addr));
+			if (ubgq == ~0ULL)
+				dev_info(adev->dev,
+					 "gfx: GPIPE UBGQ did not answer; binding anyway\n");
+		}
+
+		/*
+		 * These two commands are what actually reload the ring into the
+		 * GPIPE, so their results decide whether the ring is usable.
+		 * Discarding them and setting ring->ready unconditionally makes
+		 * any "re-initialised" report unfalsifiable and sends the next
+		 * recovery down the same path: a ring that did not answer is not
+		 * ready.
+		 */
+		bgq = loonggpu_cmd_exec(adev,
 			LG2XX_ICMD32i(LG2XX_ICMD32_MOP_GPIPE,
 				LG2XX_ICMD32_SOP_GPIPE_BGQ, 0),
 			lower_32_bits(ring->gpu_addr), upper_32_bits(ring->gpu_addr));
-		loonggpu_cmd_exec(adev,
+		gqsz = loonggpu_cmd_exec(adev,
 			LG2XX_ICMD32i(LG2XX_ICMD32_MOP_GPIPE,
 				LG2XX_ICMD32_SOP_GPIPE_GQSZ, 0),
 			ring->ring_size / 4, 0);
+		if (bgq == ~0ULL || gqsz == ~0ULL) {
+			dev_err(adev->dev,
+				"gfx: GPIPE ring reload did not answer (BGQ=%s, GQSZ=%s); leaving the ring not ready\n",
+				bgq == ~0ULL ? "timeout" : "ok",
+				gqsz == ~0ULL ? "timeout" : "ok");
+			return -ETIMEDOUT;
+		}
 	} else {
 		DRM_ERROR("%s Illegal Family type %d\n", __FUNCTION__, adev->family_type);
 	}
@@ -673,7 +763,7 @@ static void gfx_ring_emit_ib_gfx(struct loonggpu_ring *ring,
 				      struct loonggpu_ib *ib,
 				      unsigned vmid, bool ctx_switch)
 {
-	u32 header, control = 0;
+	u32 header = 0, control = 0;
 
 	if (ring->adev->family_type == CHIP_LG100)
 		header = GSPKT(GSPKT_INDIRECT, 3);
@@ -707,17 +797,28 @@ static void gfx_ring_emit_fence_gfx(struct loonggpu_ring *ring, u64 addr,
 		if (write64bit)
 			loonggpu_ring_write(ring, upper_32_bits(seq));
 	} else if (ring->adev->family_type == CHIP_LG200 || ring->adev->family_type == CHIP_LG210) {
+		/*
+		 * One frame shape for both fences: VMID(0) + WB32(0) +
+		 * address64 + data32 + DBAR (+ INTR).
+		 *
+		 * The writeback is 32-bit on purpose.  WB32 consumes exactly one
+		 * data dword, so appending a high word for a 64-bit fence writes a
+		 * dword the packet does not read; it stays harmless only because a
+		 * sequence is a u32 whose high word is zero and decodes as NOP.
+		 * The GFX ring's sequences are u32 by construction
+		 * (fence_drv.sync_seq, job->uf_sequence), so the 64-bit form is
+		 * not used on GPIPE.
+		 *
+		 * DBAR follows every writeback: it orders command-processor
+		 * writes, so the word and the kernel's wb slot are visible before
+		 * the INTR below.  It does not drain the graphics pipe.
+		 */
 		loonggpu_ring_write(ring, LG2XX_SCMD32(LG2XX_SCMD32_OP_VMID, 0));
-		loonggpu_ring_write(ring, LG2XX_SCMD32(write64bit?LG2XX_SCMD32_OP_WB32:
-				LG2XX_SCMD32_OP_WB32, 0));
+		loonggpu_ring_write(ring, LG2XX_SCMD32(LG2XX_SCMD32_OP_WB32, 0));
 		loonggpu_ring_write(ring, lower_32_bits(addr));
 		loonggpu_ring_write(ring, upper_32_bits(addr));
 		loonggpu_ring_write(ring, lower_32_bits(seq));
-	
-		if (write64bit)
-			loonggpu_ring_write(ring, upper_32_bits(seq));
-		else
-			loonggpu_ring_write(ring, LG2XX_SCMD32_OP_DBAR);
+		loonggpu_ring_write(ring, LG2XX_SCMD32_OP_DBAR);
 
 		if (int_sel)
 			loonggpu_ring_write(ring, GSPKT(LG2XX_SCMD32_OP_INTR, 0));
@@ -770,7 +871,7 @@ static void gfx_ring_emit_vm_flush(struct loonggpu_ring *ring,
 static void gfx_ring_emit_wreg(struct loonggpu_ring *ring, uint32_t reg,
 				  uint32_t val)
 {
-	if (ring->adev->family_type == CHIP_LG100) 
+	if (ring->adev->family_type == CHIP_LG100)
 		loonggpu_ring_write(ring, GSPKT(GSPKT_WRITE, 2) | WRITE_DST_SEL(0) | WRITE_WAIT);
 	else if (ring->adev->family_type == CHIP_LG200 || ring->adev->family_type == CHIP_LG210)
 		loonggpu_ring_write(ring, LG2XX_SCMD32(LG2XX_SCMD32_OP_WREG, 0));
@@ -809,7 +910,7 @@ static int gfx_eop_irq(struct loonggpu_device *adev,
 
 	switch (me_id) {
 	case 0:
-		loonggpu_fence_process(&adev->gfx.gfx_ring[0]);
+		loonggpu_fence_irq(&adev->gfx.gfx_ring[0]);
 		break;
 	case 1:
 	case 2:
@@ -844,9 +945,12 @@ static struct loonggpu_ring_funcs gfx_ring_funcs_gfx = {
 		7 +  /* COND_EXEC */
 		1 +  /* PIPELINE_SYNC */
 		VI_FLUSH_GPU_TLB_NUM_WREG * 5 + 9 + /* VM_FLUSH */
-		5 +  /* FENCE for VM_FLUSH */
+		7 +  /* FENCE for VM_FLUSH: WB32 + DBAR (+ INTR) */
 		3 + /* CNTX_CTRL */
-		5 + 5,/* FENCE x2 */
+		/* FENCE x2: user fence WB32 + DBAR = 6, kernel fence
+		 * WB32 + DBAR + INTR = 7 (see gfx_ring_emit_fence_gfx) */
+		6 + 7 +
+		3,  /* DVFS event when enabled */
 	.emit_ib_size =	4, /* gfx_ring_emit_ib_gfx */
 	.emit_ib = gfx_ring_emit_ib_gfx,
 	.emit_fence = gfx_ring_emit_fence_gfx,

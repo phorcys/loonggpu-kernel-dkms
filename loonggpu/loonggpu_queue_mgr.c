@@ -7,7 +7,9 @@ static int loonggpu_queue_mapper_init(struct loonggpu_queue_mapper *mapper,
 	if (!mapper)
 		return -EINVAL;
 
-	if (hw_ip > LOONGGPU_MAX_IP_NUM)
+	/* The mapper array has exactly LOONGGPU_MAX_IP_NUM entries, so an index
+	 * equal to the limit is already out of range. */
+	if (hw_ip < 0 || hw_ip >= LOONGGPU_MAX_IP_NUM)
 		return -EINVAL;
 
 	mapper->hw_ip = hw_ip;
@@ -37,11 +39,35 @@ static int loonggpu_update_cached_map(struct loonggpu_queue_mapper *mapper,
 	return 0;
 }
 
+/*
+ * A mapping is only a mapping while the engine exists.  Every path that hands a
+ * ring to a caller goes through this check: an address inside struct
+ * loonggpu_device is not evidence that the IP block was ever initialised (on
+ * LG200 there is no DPIPE/EPIPE block, on LG100 no BPIPE block at all), and the
+ * caller dereferences ring->funcs immediately.  See
+ * loonggpu_ring_is_registered().
+ */
+static int loonggpu_check_mapped_ring(struct loonggpu_queue_mapper *mapper,
+				     u32 ring,
+				     struct loonggpu_ring **out_ring)
+{
+	if (*out_ring && loonggpu_ring_is_registered(*out_ring))
+		return 0;
+
+	DRM_DEBUG("ip %d ring %u has no registered engine\n",
+		  mapper->hw_ip, ring);
+	*out_ring = NULL;
+
+	return -ENODEV;
+}
+
 static int loonggpu_identity_map(struct loonggpu_device *adev,
 			       struct loonggpu_queue_mapper *mapper,
 			       u32 ring,
 			       struct loonggpu_ring **out_ring)
 {
+	int r;
+
 	switch (mapper->hw_ip) {
 	case LOONGGPU_HW_IP_GFX:
 		*out_ring = &adev->gfx.gfx_ring[ring];
@@ -64,6 +90,12 @@ static int loonggpu_identity_map(struct loonggpu_device *adev,
 		return -EINVAL;
 	}
 
+	/* Never cache an engine that does not exist: a cached NULL-able address
+	 * would be handed out again on the next lookup. */
+	r = loonggpu_check_mapped_ring(mapper, ring, out_ring);
+	if (r)
+		return r;
+
 	return loonggpu_update_cached_map(mapper, ring, *out_ring);
 }
 
@@ -72,6 +104,8 @@ static enum loonggpu_ring_type loonggpu_hw_ip_to_ring_type(int hw_ip)
 	switch (hw_ip) {
 	case LOONGGPU_HW_IP_GFX:
 		return LOONGGPU_RING_TYPE_GFX;
+	case LOONGGPU_HW_IP_COMPUTE:
+		return LOONGGPU_RING_TYPE_COMPUTE;
 	case LOONGGPU_HW_IP_DMA:
 		return LOONGGPU_RING_TYPE_XDMA;
 	case LOONGGPU_HW_IP_BPIPE:
@@ -107,6 +141,10 @@ static int loonggpu_lru_map(struct loonggpu_device *adev,
 
 	r = loonggpu_ring_lru_get(adev, ring_type, ring_blacklist,
 				j, lru_pipe_order, out_ring);
+	if (r)
+		return r;
+
+	r = loonggpu_check_mapped_ring(mapper, user_ring, out_ring);
 	if (r)
 		return r;
 
@@ -179,13 +217,19 @@ int loonggpu_queue_mgr_map(struct loonggpu_device *adev,
 			 struct loonggpu_ring **out_ring)
 {
 	int r, ip_num_rings = 0;
-	struct loonggpu_queue_mapper *mapper = &mgr->mapper[hw_ip];
+	struct loonggpu_queue_mapper *mapper;
 
 	if (!adev || !mgr || !out_ring)
 		return -EINVAL;
 
 	if (hw_ip >= LOONGGPU_MAX_IP_NUM)
 		return -EINVAL;
+	if (hw_ip == LOONGGPU_HW_IP_COMPUTE) {
+		*out_ring = NULL;
+		return -ENODEV;
+	}
+
+	mapper = &mgr->mapper[hw_ip];
 
 	if (ring >= LOONGGPU_MAX_RINGS)
 		return -EINVAL;
@@ -223,9 +267,13 @@ int loonggpu_queue_mgr_map(struct loonggpu_device *adev,
 
 	*out_ring = loonggpu_get_cached_map(mapper, ring);
 	if (*out_ring) {
-		/* cache hit */
-		r = 0;
-		goto out_unlock;
+		/* cache hit - but a cached pointer that no longer names a live
+		 * engine is not a mapping.  Drop it and resolve again rather
+		 * than reporting -ENODEV for a device that still has the ring. */
+		r = loonggpu_check_mapped_ring(mapper, ring, out_ring);
+		if (!r)
+			goto out_unlock;
+		mapper->queue_map[ring] = NULL;
 	}
 
 	switch (mapper->hw_ip) {

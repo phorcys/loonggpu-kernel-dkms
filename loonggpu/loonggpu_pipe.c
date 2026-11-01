@@ -92,14 +92,14 @@ int loonggpu_pipe_ring_test_ring(struct loonggpu_ring *ring)
 	tmp = 0xCAFEDEAD;
 	adev->wb.wb[index] = cpu_to_le32(tmp);
 
-	r = loonggpu_ring_alloc(ring, 4);
+	r = loonggpu_ring_alloc(ring, 4, LOONGGPU_EMIT_DIRECT);
 	if (r) {
 		DRM_ERROR("loonggpu: dma failed to lock ring %d (%d).\n", ring->idx, r);
 		loonggpu_device_wb_free(adev, index);
 		return r;
 	}
 
-	if (adev->family_type == CHIP_LG100) 
+	if (adev->family_type == CHIP_LG100)
 		loonggpu_ring_write(ring, GSPKT(GSPKT_WRITE, 3) | WRITE_DST_SEL(1) | WRITE_WAIT);
 	else if (adev->family_type == CHIP_LG200 ||
 		 adev->family_type == CHIP_LG210)
@@ -110,7 +110,11 @@ int loonggpu_pipe_ring_test_ring(struct loonggpu_ring *ring)
 	loonggpu_ring_write(ring, lower_32_bits(gpu_addr));
 	loonggpu_ring_write(ring, upper_32_bits(gpu_addr));
 	loonggpu_ring_write(ring, 0xDEADBEEF);
-	loonggpu_ring_commit(ring);
+	r = loonggpu_ring_commit(ring);
+	if (r) {
+		loonggpu_device_wb_free(adev, index);
+		return r;
+	}
 
 	for (i = 0; i < 4 * adev->usec_timeout; i++) {
 		tmp = le32_to_cpu(adev->wb.wb[index]);
@@ -153,7 +157,7 @@ static int loonggpu_pipe_ring_test_ibs(struct loonggpu_ring *ring, long timeout,
 	tmp = 0xCAFEDEAD;
 	adev->wb.wb[index] = cpu_to_le32(tmp);
 	memset(&ib, 0, sizeof(ib));
-	r = loonggpu_ib_get(adev, NULL, r_size, &ib);
+	r = loonggpu_ib_get_for_test(adev, r_size, &ib);
 	if (r) {
 		DRM_ERROR("loonggpu: failed to get ib (%ld).\n", r);
 		goto err0;

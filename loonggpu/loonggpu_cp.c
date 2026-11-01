@@ -20,6 +20,73 @@ static int loonggpu_cp_wait_for_idle(struct loonggpu_device *adev)
 	return -ETIMEDOUT;
 }
 
+/*
+ * Bounded, silent CP-idle check.
+ *
+ * loonggpu_cp_wait_done() polls for adev->usec_timeout and prints a "cp hang"
+ * error when it expires.  That is right at init/reset, where a timeout really
+ * is a hang; it is wrong on a submission-path boundary, where the CP is
+ * legitimately busy and a multi-second spin plus an error line would turn an
+ * ordinary busy device into a false alarm.
+ *
+ * Returns true when the CP status word reports DONE within @usec.
+ */
+bool loonggpu_cp_wait_idle_us(struct loonggpu_device *adev, unsigned int usec)
+{
+	unsigned int i;
+
+	for (i = 0; i + 10 <= usec; i += 10) {
+		if (RREG32(LOONGGPU_STATUS) == GSCMD_STS_DONE)
+			return true;
+		udelay(10);
+	}
+	return RREG32(LOONGGPU_STATUS) == GSCMD_STS_DONE;
+}
+
+static atomic_t cp_idle_timeouts = ATOMIC_INIT(0);
+
+/*
+ * The one boundary wait used by the VMID handover and by VM teardown.
+ *
+ * Both are points where the hardware may still be naming the old page
+ * directory: a handover rewrites the PD base of a VMID the previous client's
+ * packets may still name, and loonggpu_vm_fini() frees the levels a walk may
+ * still be reading.  The walk itself is command-processor work, so CP idle is
+ * the relevant guard; it does not claim to drain the graphics pipe.
+ *
+ * Bounded and non-sleeping.  A timeout is counted, not treated as a hang: the
+ * PD base rewrite is still ordered by the previous owner's fence, and aborting
+ * a submission here would turn a slow device into a failed one.
+ */
+bool loonggpu_wait_cp_idle_at_boundary(struct loonggpu_device *adev,
+				       const char *why)
+{
+	if (!loonggpu_vmid_handover_idle || in_interrupt())
+		return false;
+
+	if (loonggpu_cp_wait_idle_us(adev, loonggpu_vmid_handover_idle_us))
+		return true;
+
+	atomic_inc(&cp_idle_timeouts);
+	dev_dbg_ratelimited(adev->dev, "%s: CP still busy after %d us\n",
+			    why, loonggpu_vmid_handover_idle_us);
+	return false;
+}
+
+static int loonggpu_cp_idle_timeouts_get(char *buffer,
+					 const struct kernel_param *kp)
+{
+	return sprintf(buffer, "%d\n", atomic_read(&cp_idle_timeouts));
+}
+
+static const struct kernel_param_ops cp_idle_timeouts_ops = {
+	.get = loonggpu_cp_idle_timeouts_get,
+};
+
+module_param_cb(cp_idle_timeouts, &cp_idle_timeouts_ops, NULL, 0444);
+MODULE_PARM_DESC(cp_idle_timeouts,
+	"Times a VMID handover or VM teardown did not see the command processor idle within vmid_handover_idle_us");
+
 int loonggpu_cp_enable(struct loonggpu_device *adev, bool enable)
 {
 	int i;
@@ -115,8 +182,8 @@ int loonggpu_cp_gfx_load_microcode(struct loonggpu_device *adev)
 
 static void loonggpu_get_version(struct loonggpu_device *adev)
 {
-	u32 cp_fw_version;
-	u32 cp_feature_version;
+	u32 cp_fw_version = 0;
+	u32 cp_feature_version = 0;
 	u32 hw_inf;
 	u32 hw_version;
 	u8 fw_major;

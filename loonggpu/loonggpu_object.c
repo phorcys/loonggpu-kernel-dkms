@@ -13,6 +13,7 @@
 #include "loonggpu_bo_pin_helper.h"
 #include "loonggpu_sync_helper.h"
 #include "loonggpu_dma_resv_helper.h"
+#include "loonggpu_cp.h"
 
 /**
  * DOC: loonggpu_object
@@ -26,6 +27,126 @@
  * uvd, etc. for kernel managed allocations used by the GPU.
  *
  */
+
+/**
+ * DOC: bo_gpu_wait_ms (uint)
+ *
+ * Bound on the wait loonggpu_bo_wait_gpu_done() performs before a buffer's page
+ * table entries are taken away or its backing store is released.
+ *
+ * This wait is the driver's own implicit synchronization.  A submission
+ * attaches its fence to every buffer in the validated list through
+ * ttm_eu_fence_buffer_objects(), which records it at DMA_RESV_USAGE_BOOKKEEP,
+ * and a wait only sees the fences of the use cases at or above the one it asks
+ * for.  A buffer therefore looked idle the moment the client closed its GEM
+ * handle, its PTEs were cleared while the pipe was still fetching from it, and
+ * the MMU reported the access at an address nothing maps.
+ *
+ * Waiting at DMA_RESV_USAGE_BOOKKEEP asks for every fence on the object,
+ * including the submission fences nothing else waits for.  0 disables the wait.
+ */
+uint loonggpu_bo_gpu_wait_ms = 10000;
+module_param_named(bo_gpu_wait_ms, loonggpu_bo_gpu_wait_ms, uint, 0644);
+MODULE_PARM_DESC(bo_gpu_wait_ms,
+		 "Milliseconds loonggpu_bo_wait_gpu_done() waits before a BO's VA is unmapped or its memory freed (0 = do not wait)");
+
+/**
+ * DOC: bo_gpu_wait_trace (bool)
+ *
+ * Print how long loonggpu_bo_wait_gpu_done() actually waited whenever it waited
+ * at all, which separates "the fences were already signalled" from "the wait is
+ * what keeps the pipe off freed memory".
+ */
+bool loonggpu_bo_gpu_wait_trace;
+module_param_named(bo_gpu_wait_trace, loonggpu_bo_gpu_wait_trace, bool, 0644);
+MODULE_PARM_DESC(bo_gpu_wait_trace,
+		 "Report every loonggpu_bo_wait_gpu_done() wait that was not instantaneous");
+
+/**
+ * DOC: bo_gpu_wait_idle (bool)
+ *
+ * Ask the command processor for idle before a buffer loses its VA or memory,
+ * instead of trusting the signal.
+ *
+ * A fence on this part is a command-processor event, and the command processor
+ * runs ahead of the graphics pipe: a fence can retire several submissions
+ * before the pipe has finished reading what those submissions named.  Waiting
+ * for the fences alone therefore leaves a window in which every fence has
+ * signalled and the pipe is still fetching.
+ *
+ * loonggpu_cp_wait_done() polls the CP's own status word (bounded by
+ * usec_timeout, udelay only, no sleeping), so it is safe on every path that
+ * frees a buffer.  Off by default because of its cost;
+ * loonggpu.bo_gpu_wait_idle=1 turns it on at runtime.
+ */
+bool loonggpu_bo_gpu_wait_idle;
+module_param_named(bo_gpu_wait_idle, loonggpu_bo_gpu_wait_idle, bool, 0644);
+MODULE_PARM_DESC(bo_gpu_wait_idle,
+		 "Wait for the command processor to report idle before a BO's VA is unmapped or its memory freed");
+
+/**
+ * loonggpu_bo_wait_gpu_done - wait until no submission can still touch @bo
+ *
+ * @bo: buffer object about to lose its VA or its backing store
+ * @why: where the wait is taken from, for the log
+ *
+ * Called before loonggpu_vm_bo_rmv() clears the PTEs of @bo and before the
+ * backing store is released.  Both are only safe once every fence the object
+ * carries has signalled, including the DMA_RESV_USAGE_BOOKKEEP fences a CS
+ * submission leaves behind.
+ *
+ * Not taken under the reservation lock: dma_resv_wait_timeout() is the
+ * non-locking interface (loonggpu_bo_kmap() already relies on that), and a wait
+ * taken while holding the object's own lock is how a driver deadlocks against
+ * the fence it is waiting for.
+ *
+ * Returns:
+ * > 0 when nothing is left, 0 on timeout, negative on error or interruption.
+ */
+long loonggpu_bo_wait_gpu_done(struct loonggpu_bo *bo, const char *why)
+{
+	struct dma_resv *resv = bo->tbo.base.resv;
+	struct loonggpu_device *adev = loonggpu_ttm_adev(bo->tbo.bdev);
+	ktime_t start;
+	long left;
+
+	if (loonggpu_bo_gpu_wait_idle && adev && !in_interrupt()) {
+		if (!loonggpu_cp_wait_done(adev))
+			pr_err_ratelimited("loonggpu: %s: command processor did not go idle\n",
+					   why);
+	}
+
+	if (!resv || !loonggpu_bo_gpu_wait_ms)
+		return 1;
+
+	if (!loonggpu_bo_gpu_wait_trace &&
+	    dma_resv_test_signaled(resv, DMA_RESV_USAGE_BOOKKEEP))
+		return 1;
+
+	start = ktime_get();
+	left = dma_resv_wait_timeout(resv, DMA_RESV_USAGE_BOOKKEEP, true,
+				     msecs_to_jiffies(loonggpu_bo_gpu_wait_ms));
+	if (left == 0) {
+		struct dma_resv_iter cursor;
+		struct dma_fence *fence;
+
+		pr_err_ratelimited("loonggpu: %s: BO still referenced by the GPU after %u ms, releasing anyway\n",
+				   why, loonggpu_bo_gpu_wait_ms);
+		dma_resv_iter_begin(&cursor, resv, DMA_RESV_USAGE_BOOKKEEP);
+		dma_resv_for_each_fence_unlocked(&cursor, fence) {
+			if (dma_fence_is_signaled(fence))
+				continue;
+			pr_err_ratelimited("loonggpu:   unsignalled %s fence %s seqno %llu\n",
+					   why, dma_fence_timeline_name(fence),
+					   (unsigned long long)fence->seqno);
+		}
+		dma_resv_iter_end(&cursor);
+	} else if (left > 0 && loonggpu_bo_gpu_wait_trace) {
+		pr_info("loonggpu: %s: waited %lld us for the GPU to drop the BO\n",
+			why, (long long)ktime_us_delta(ktime_get(), start));
+	}
+	return left;
+}
 
 static bool loonggpu_bo_need_backup(struct loonggpu_device *adev)
 {
@@ -63,6 +184,24 @@ static void loonggpu_bo_destroy(struct ttm_buffer_object *tbo)
 {
 	struct loonggpu_device *adev = loonggpu_ttm_adev(tbo->bdev);
 	struct loonggpu_bo *bo = ttm_to_loonggpu_bo(tbo);
+
+	/*
+	 * A buffer can still be referenced by an unretired submission while it is
+	 * being destroyed: DRM closes the file's GEM handles (drm_gem_release)
+	 * BEFORE it calls the driver's ->postclose, and a client that dies
+	 * outright never runs its own teardown at all.  Freeing the backing store
+	 * there is a use-after-free the GPU reports as
+	 * VM_CONTEXT1_PROTECTION_FAULT at an unmapped address.
+	 *
+	 * Waiting for the buffer's fences here covers every path that frees a BO,
+	 * which the entity flush in loonggpu_ctx_mgr_entity_fini() cannot: that
+	 * runs in ->postclose, i.e. after drm_gem_release.  The wait is
+	 * bounded for the reason loonggpu_vm_fini() documents (an unbounded wait in
+	 * driver context is how a task ends up unkillable in D state), and a
+	 * timeout is reported instead of silently freeing memory the pipe may
+	 * still read.
+	 */
+	loonggpu_bo_wait_gpu_done(bo, "bo destroy");
 
 	if (lg_bo_pin_count(bo) > 0)
 		loonggpu_bo_subtract_pin_size(bo);
@@ -118,7 +257,8 @@ void loonggpu_bo_placement_from_domain(struct loonggpu_bo *abo, u32 domain)
 	u64 flags = abo->flags;
 	u32 c = 0;
 
-	if (domain & LOONGGPU_GEM_DOMAIN_VRAM) {
+if ((domain & LOONGGPU_GEM_DOMAIN_VRAM) &&
+	    c < LOONGGPU_BO_MAX_PLACEMENTS) {
 		unsigned visible_pfn = adev->gmc.visible_vram_size >> PAGE_SHIFT;
 
 		places[c].fpfn = 0;
@@ -133,7 +273,8 @@ void loonggpu_bo_placement_from_domain(struct loonggpu_bo *abo, u32 domain)
 	#endif
 
 	#if defined(TTM_PL_FLAG_NO_EVICT)
-		if (flags & LOONGGPU_GEM_CREATE_COMPRESSED_MASK)
+		if (flags & (LOONGGPU_GEM_CREATE_COMPRESSED_MASK |
+		             LOONGGPU_GEM_CREATE_VM_ALWAYS_VALID))
 			places[c].flags |= TTM_PL_FLAG_NO_EVICT;
 	#endif
 
@@ -152,7 +293,8 @@ void loonggpu_bo_placement_from_domain(struct loonggpu_bo *abo, u32 domain)
 		c++;
 	}
 
-	if (domain & LOONGGPU_GEM_DOMAIN_DOORBELL) {
+if ((domain & LOONGGPU_GEM_DOMAIN_DOORBELL) &&
+	    c < LOONGGPU_BO_MAX_PLACEMENTS) {
 		places[c].fpfn = 0;
 		places[c].lpfn = 0;
 #if defined(TTM_PL_FLAG_PRIV)
@@ -164,7 +306,8 @@ void loonggpu_bo_placement_from_domain(struct loonggpu_bo *abo, u32 domain)
 		c++;
 	}
 
-	if (domain & LOONGGPU_GEM_DOMAIN_GTT) {
+if ((domain & LOONGGPU_GEM_DOMAIN_GTT) &&
+	    c < LOONGGPU_BO_MAX_PLACEMENTS) {
 		places[c].fpfn = 0;
 		if (flags & LOONGGPU_GEM_CREATE_SHADOW)
 			places[c].lpfn = adev->gmc.gart_size >> PAGE_SHIFT;
@@ -186,7 +329,8 @@ void loonggpu_bo_placement_from_domain(struct loonggpu_bo *abo, u32 domain)
 		c++;
 	}
 
-	if (domain & LOONGGPU_GEM_DOMAIN_CPU) {
+if ((domain & LOONGGPU_GEM_DOMAIN_CPU) &&
+	    c < LOONGGPU_BO_MAX_PLACEMENTS) {
 		places[c].fpfn = 0;
 		places[c].lpfn = 0;
 	#if defined(TTM_PL_FLAG_SYSTEM)
@@ -219,7 +363,16 @@ void loonggpu_bo_placement_from_domain(struct loonggpu_bo *abo, u32 domain)
 		c++;
 	}
 
-	BUG_ON(c >= LOONGGPU_BO_MAX_PLACEMENTS);
+	/*
+	 * A bounds check, not an assertion.  Every block above is guarded by
+	 * "c < LOONGGPU_BO_MAX_PLACEMENTS", so this clamp is unreachable, but c
+	 * becomes TTM's num_placement and a BUG_ON would be reachable from
+	 * userspace: a GEM_CREATE naming VRAM|GTT|CPU is a legal request and
+	 * must not turn into a kernel BUG.  The array is sized for all four
+	 * emitters, so neither an overrun nor a BUG() is possible.
+	 */
+	if (WARN_ON_ONCE(c > LOONGGPU_BO_MAX_PLACEMENTS))
+		c = LOONGGPU_BO_MAX_PLACEMENTS;
 
 	placement->num_placement = c;
 	placement->placement = places;
@@ -384,7 +537,7 @@ void loonggpu_bo_free_kernel(struct loonggpu_bo **bo, u64 *gpu_addr,
 		*cpu_addr = NULL;
 }
 
-/* Validate bo size is bit bigger then the request domain */
+/* True when @size fits in the manager of one of the requested domains. */
 static bool loonggpu_bo_validate_size(struct loonggpu_device *adev,
 					  unsigned long size, u32 domain)
 {
@@ -412,7 +565,7 @@ static bool loonggpu_bo_validate_size(struct loonggpu_device *adev,
 	}
 
 
-	/* TODO add more domains checks, such as LOONGGPU_GEM_DOMAIN_CPU */
+	/* TODO: check the CPU and doorbell domains as well. */
 	return true;
 
 fail:
@@ -463,6 +616,7 @@ static int loonggpu_bo_do_create(struct loonggpu_device *adev,
 	bo->allowed_domains = bo->preferred_domains;
 	if (bp->type != ttm_bo_type_kernel &&
 	    !(bp->flags & LOONGGPU_GEM_CREATE_DISCARDABLE) &&
+	    !(bp->flags & LOONGGPU_GEM_CREATE_VM_ALWAYS_VALID) &&
 	    bo->allowed_domains == LOONGGPU_GEM_DOMAIN_VRAM)
 		bo->allowed_domains |= LOONGGPU_GEM_DOMAIN_GTT;
 
@@ -638,7 +792,7 @@ int loonggpu_bo_backup_to_shadow(struct loonggpu_device *adev,
 	if (r)
 		goto err;
 
-	r = loonggpu_copy_buffer(ring, bo_addr, shadow_addr,
+	r = loonggpu_copy_buffer(ring, bo, shadow, bo_addr, shadow_addr,
 			       loonggpu_bo_size(bo), resv, fence,
 			       direct, false);
 	if (!r)
@@ -720,7 +874,7 @@ int loonggpu_bo_restore_from_shadow(struct loonggpu_device *adev,
 	if (r)
 		goto err;
 
-	r = loonggpu_copy_buffer(ring, shadow_addr, bo_addr,
+	r = loonggpu_copy_buffer(ring, shadow, bo, shadow_addr, bo_addr,
 			       loonggpu_bo_size(bo), resv, fence,
 			       direct, false);
 	if (!r)
@@ -731,11 +885,48 @@ err:
 }
 
 /**
+ * DOC: bo_kmap_wait_ms (int)
+ *
+ * Bound on the wait loonggpu_bo_kmap() performs on a buffer object's
+ * reservation.  The wait is bounded because a failed recovery cannot prove
+ * that every previously emitted fence drained; an unbounded wait on the display path lets one wedged
+ * submission block every page flip behind it.  On timeout the function logs the
+ * unsignalled fences (driver, timeline, seqno), which names the owner, and
+ * returns -ETIMEDOUT so the page flip fails instead of the session dying.  0
+ * restores the default behaviour.
+ */
+int loonggpu_bo_kmap_wait_ms = 5000;
+module_param_named(bo_kmap_wait_ms, loonggpu_bo_kmap_wait_ms, int, 0644);
+MODULE_PARM_DESC(bo_kmap_wait_ms,
+                 "Milliseconds loonggpu_bo_kmap() waits for a BO reservation (0 = unbounded)");
+
+/**
+ * DOC: bo_kmap_wait_usage (int)
+ *
+ * Which fences of a buffer object's reservation a kernel map waits for.
+ *
+ * 0 = DMA_RESV_USAGE_KERNEL: the kernel only has to wait for the fences *it* added for its own
+ * memory management.  1 = DMA_RESV_USAGE_WRITE, which also waits for every
+ * userspace submission that named the buffer.
+ *
+ * The strict arm is wrong for a kernel map: a submission fence is a statement
+ * about the client's use of the buffer, not about the kernel's right to read
+ * it, and blocking on one turns any slow submission into a block in the kernel
+ * path that touches the same buffer.  The client's ordering is carried by the
+ * fences of its own submission, which is where it belongs.
+ */
+int loonggpu_bo_kmap_wait_usage;
+module_param_named(bo_kmap_wait_usage, loonggpu_bo_kmap_wait_usage, int, 0644);
+MODULE_PARM_DESC(bo_kmap_wait_usage,
+                 "0 = kernel map waits only for kernel fences, 1 = also for every userspace submission");
+
+/**
  * loonggpu_bo_kmap - map an &loonggpu_bo buffer object
  * @bo: &loonggpu_bo buffer object to be mapped
  * @ptr: kernel virtual address to be returned
  *
- * Calls ttm_bo_kmap() to set up the kernel virtual mapping; calls
+ * Waits for the reservation as bo_kmap_wait_usage and bo_kmap_wait_ms
+ * describe, calls ttm_bo_kmap() to set up the kernel virtual mapping, then
  * loonggpu_bo_kptr() to get the kernel virtual address.
  *
  * Returns:
@@ -757,7 +948,41 @@ int loonggpu_bo_kmap(struct loonggpu_bo *bo, void **ptr)
 		return 0;
 	}
 
-	r = lg_dma_resv_wait_timeout_rcu(resv, LG_DMA_RESV_USAGE_WRITE, false, false, MAX_SCHEDULE_TIMEOUT);
+	/*
+	 * The bound is not the ordering mechanism - the usage below is - it only
+	 * keeps a reservation fence that never signals from becoming an unbounded
+	 * sleep on a kernel path.  bo_kmap_wait_usage says what a kernel map is
+	 * entitled to wait for, and why waiting for every userspace submission
+	 * here is wrong.
+	 */
+	{
+		const unsigned long usage = loonggpu_bo_kmap_wait_usage
+			? LG_DMA_RESV_USAGE_WRITE : LG_DMA_RESV_USAGE_KERNEL;
+		const unsigned long timeout = loonggpu_bo_kmap_wait_ms
+			? msecs_to_jiffies(loonggpu_bo_kmap_wait_ms)
+			: MAX_SCHEDULE_TIMEOUT;
+
+		r = lg_dma_resv_wait_timeout_rcu(resv, usage, false, false,
+						 timeout);
+	}
+	if (r == 0) {
+		struct dma_resv_iter cursor;
+		struct dma_fence *fence;
+
+		dma_resv_iter_begin(&cursor, resv, LG_DMA_RESV_USAGE_BOOKKEEP);
+		dma_resv_for_each_fence_unlocked(&cursor, fence) {
+			if (dma_fence_is_signaled(fence))
+				continue;
+			pr_err_ratelimited("loonggpu: kmap wait of %d ms timed out; unsignalled fence from %s (timeline %s, seqno %llu, context %llu)\n",
+					   loonggpu_bo_kmap_wait_ms,
+					   dma_fence_driver_name(fence),
+					   dma_fence_timeline_name(fence),
+					   (unsigned long long)fence->seqno,
+					   (unsigned long long)fence->context);
+		}
+		dma_resv_iter_end(&cursor);
+		return -ETIMEDOUT;
+	}
 	if (r < 0)
 		return r;
 
@@ -1015,7 +1240,9 @@ int loonggpu_bo_unpin(struct loonggpu_bo *bo)
  */
 int loonggpu_bo_evict_vram(struct loonggpu_device *adev)
 {
-	/* late 2.6.33 fix IGP hibernate - we need pm ops to do this correct */
+	/* VRAM is evicted on APUs too.  Skipping it there would be cheaper, but
+	 * the hibernate path needs the driver's pm ops to restore the buffer
+	 * before that test can be enabled. */
 	if (0 && (adev->flags & LOONGGPU_IS_APU)) {
 		/* Useless to evict on IGP chips */
 		return 0;
@@ -1269,8 +1496,8 @@ void loonggpu_bo_move_notify(struct ttm_buffer_object *bo,
  * loonggpu_bo_fault_reserve_notify - notification about a memory fault
  * @bo: pointer to a buffer object
  *
- * Notifies the driver we are taking a fault on this BO and have reserved it,
- * also performs bookkeeping.
+ * Tells the driver that a fault is being taken on this BO, which is already
+ * reserved, and updates the bookkeeping.
  * TTM driver callback for dealing with vm faults.
  *
  * Returns:
@@ -1304,7 +1531,7 @@ int loonggpu_bo_fault_reserve_notify(struct ttm_buffer_object *bo)
 	if (abo->pin_count > 0)
 		return -EINVAL;
 
-	/* hurrah the memory is not visible ! */
+	/* The memory is not visible to the CPU: move the BO where it is. */
 	atomic64_inc(&adev->num_vram_cpu_page_faults);
 	loonggpu_bo_placement_from_domain(abo, LOONGGPU_GEM_DOMAIN_VRAM |
 					LOONGGPU_GEM_DOMAIN_GTT);
@@ -1337,6 +1564,14 @@ void loonggpu_bo_fence(struct loonggpu_bo *bo, struct dma_fence *fence,
 {
 	lg_dma_resv_t *resv = to_dma_resv(bo);
 
+#if defined(LG_DMA_RESV_ADD_FENCE)
+	/* The legacy CS BO list does not describe shader read/write intent.
+	 * Its internal lifetime gate must therefore conservatively be WRITE,
+	 * including when a caller asks for shared/BOOKKEEP result tracking.
+	 * Modern dma_resv keeps other contexts' unsignaled access fences. */
+	if (loonggpu_is_access_fence(fence))
+		shared = false;
+#endif
 	if (shared)
 		lg_dma_resv_add_shared_fence(resv, fence);
 	else
@@ -1393,7 +1628,7 @@ int loonggpu_bo_sync_wait(struct loonggpu_bo *bo, enum loonggpu_sync_mode sync_m
 
 /**
  * loonggpu_bo_gpu_offset - return GPU offset of bo
- * @bo:	loonggpu object for which we query the offset
+ * @bo:	loonggpu object whose offset is queried
  *
  * Note: object should either be pinned or reserved when calling this
  * function, it might be useful to add check for this for debugging.

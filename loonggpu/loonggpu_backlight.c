@@ -158,7 +158,7 @@ static void loonggpu_backlight_power(struct loonggpu_backlight *ls_bl, bool enab
  	struct loonggpu_device *adev;
 	struct loonggpu_bridge_phy *bridge_phy;
 
-	if (IS_ERR(ls_bl))
+	if (!ls_bl)
 		return;
 
  	if (IS_ERR(ls_bl->pwm))
@@ -322,7 +322,7 @@ static int loonggpu_backlight_hw_request_init(struct loonggpu_backlight *ls_bl)
 	 * exported.  Even some dirty hack might allow us to call it from a
 	 * module, doing so would still cause a deadlock.
 	 *
-	 * See https://github.com/AOSC-Tracking/linux/commit/6ce646344dfb.
+	 * The PWM provider is obtained through the normal device interface.
 	 */
 	ls_bl->pwm = pwm_get(adev->ddev->dev, "gsgpu_backlight");
 
@@ -348,8 +348,8 @@ static int loonggpu_backlight_hw_request_init(struct loonggpu_backlight *ls_bl)
 
 	/*
 	 * FIXME: The LCD backlight enable/disable and LCD power
-	 * enable/disable support is removed for now.  The upstream
-	 * kernel seems not able to find GPIO_LCD_VDD and GPIO_LCD_EN.
+	 * enable/disable support is removed for now because the platform GPIOs
+	 * are not exposed through this driver.
 	 */
 #ifdef LG_GPIO_WORKS
 	ret = gpio_request(GPIO_LCD_VDD, "GPIO_VDD");
@@ -493,7 +493,7 @@ static struct loonggpu_backlight
 	int ret = 0;
 
 	ls_bl = kzalloc(sizeof(struct loonggpu_backlight), GFP_KERNEL);
-	if (IS_ERR(ls_bl)) {
+	if (!ls_bl) {
 		DRM_ERROR("Failed to alloc backlight.\n");
 		return NULL;
 	}

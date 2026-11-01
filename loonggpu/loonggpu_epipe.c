@@ -56,20 +56,15 @@ static int epipe_cp_epipe_resume(struct loonggpu_device *adev)
 {
 	struct loonggpu_ring *ring;
 
-        epipe_cb_wptr_offset = LOONGGPU_LG2XX_EPIPE_CB_WPTR_OFFSET;
-        epipe_cb_rptr_offset = LOONGGPU_LG2XX_EPIPE_CB_RPTR_OFFSET;
+	epipe_cb_wptr_offset = LOONGGPU_LG2XX_EPIPE_CB_WPTR_OFFSET;
+	epipe_cb_rptr_offset = LOONGGPU_LG2XX_EPIPE_CB_RPTR_OFFSET;
 
-	/* Set ring buffer size */
 	ring = &adev->epipe.ring;
 
-	/* start the ring */
+	/* Clear the ring and reset both pointers before re-arming the engine. */
 	loonggpu_ring_clear_ring(ring);
-
-	/* Initialize the ring buffer's read and write pointers */
 	ring->wptr = 0;
 	WREG32(epipe_cb_wptr_offset, lower_32_bits(ring->wptr));
-
-	/* set the RPTR */
 	WREG32(epipe_cb_rptr_offset, 0);
 
 	mdelay(1);
@@ -77,9 +72,9 @@ static int epipe_cp_epipe_resume(struct loonggpu_device *adev)
 	loonggpu_cmd_exec(adev, LG2XX_ICMD32i(LG2XX_ICMD32_MOP_EPIPE,
 			LG2XX_ICMD32_SOP_EPIPE_BBQ, 0),
 			lower_32_bits(ring->gpu_addr), upper_32_bits(ring->gpu_addr));
-        loonggpu_cmd_exec(adev, LG2XX_ICMD32i(LG2XX_ICMD32_MOP_EPIPE,
-			LG2XX_ICMD32_SOP_EPIPE_BQSZ, 0), 
-                        ring->ring_size / 4, 0);
+	loonggpu_cmd_exec(adev, LG2XX_ICMD32i(LG2XX_ICMD32_MOP_EPIPE,
+			LG2XX_ICMD32_SOP_EPIPE_BQSZ, 0),
+			ring->ring_size / 4, 0);
 
 	ring->ready = true;
 	return 0;
@@ -196,7 +191,7 @@ static int epipe_eop_irq(struct loonggpu_device *adev,
 
 	switch (me_id) {
 	case 0:
-		loonggpu_fence_process(&adev->epipe.ring);
+		loonggpu_fence_irq(&adev->epipe.ring);
 		break;
 	default:
 		DRM_ERROR("loonggpu epipe number fail 0x%x",me_id);

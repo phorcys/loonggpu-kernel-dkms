@@ -128,37 +128,6 @@ static bool loonggpu_sa_bo_try_alloc(struct loonggpu_sa_manager *sa_manager,
 	return false;
 }
 
-/**
- * loonggpu_sa_event - Check if we can stop waiting
- *
- * @sa_manager: pointer to the sa_manager
- * @size: number of bytes we want to allocate
- * @align: alignment we need to match
- *
- * Check if either there is a fence we can wait for or
- * enough free memory to satisfy the allocation directly
- */
-static bool loonggpu_sa_event(struct loonggpu_sa_manager *sa_manager,
-			    unsigned size, unsigned align)
-{
-	unsigned soffset, eoffset, wasted;
-	int i;
-
-	for (i = 0; i < LOONGGPU_SA_NUM_FENCE_LISTS; ++i)
-		if (!list_empty(&sa_manager->flist[i]))
-			return true;
-
-	soffset = loonggpu_sa_bo_hole_soffset(sa_manager);
-	eoffset = loonggpu_sa_bo_hole_eoffset(sa_manager);
-	wasted = (align - (soffset % align)) % align;
-
-	if ((eoffset - soffset) >= (size + wasted)) {
-		return true;
-	}
-
-	return false;
-}
-
 static bool loonggpu_sa_bo_next_hole(struct loonggpu_sa_manager *sa_manager,
 				   struct dma_fence **fences,
 				   unsigned *tries)
@@ -174,11 +143,10 @@ static bool loonggpu_sa_bo_next_hole(struct loonggpu_sa_manager *sa_manager,
 	}
 
 	soffset = loonggpu_sa_bo_hole_soffset(sa_manager);
-	/* to handle wrap around we add sa_manager->size */
+	/* Offsets are counted from the hole, so a block before it counts as a
+	 * pool length further on and best starts past any real distance. */
 	best = sa_manager->size * 2;
-	/* go over all fence list and try to find the closest sa_bo
-	 * of the current last
-	 */
+	/* Walk the fence lists and pick the sa_bo closest after the hole. */
 	for (i = 0; i < LOONGGPU_SA_NUM_FENCE_LISTS; ++i) {
 		struct loonggpu_sa_bo *sa_bo;
 
@@ -220,12 +188,51 @@ static bool loonggpu_sa_bo_next_hole(struct loonggpu_sa_manager *sa_manager,
 		++tries[idx];
 		sa_manager->hole = best_bo->olist.prev;
 
-		/* we knew that this one is signaled,
-		   so it's save to remote it */
+		/* Signalled, so it can be released here. */
 		loonggpu_sa_bo_remove_locked(best_bo);
 		return true;
 	}
 	return false;
+}
+
+/**
+ * loonggpu_sa_bo_manager_retire_all - release every sub-allocation at once
+ * @sa_manager: the pool
+ * @unsignaled: out, how many of them were still waiting on a fence
+ *
+ * The allocator only reclaims forward from its hole, and it stops at the first
+ * block whose fence has not signalled - that is what a bump allocator over one
+ * buffer has to do.  After a reset that pins the pool: the IB storage of the
+ * epoch the reset removed is handed back against fences the removed ring
+ * position can never signal, no later allocation gets past them, and the
+ * recovery's own control test then fails for want of its own storage.
+ *
+ * This releases all of it.  The caller must have proof that the owning epoch is
+ * gone; the fences are put, never signalled, because a client waits on its
+ * access fence and that one is retired separately.
+ *
+ * Returns the number of blocks released.
+ */
+unsigned loonggpu_sa_bo_manager_retire_all(struct loonggpu_sa_manager *sa_manager,
+					   unsigned *unsignaled)
+{
+	struct loonggpu_sa_bo *sa_bo, *tmp;
+	unsigned freed = 0, live = 0;
+
+	spin_lock(&sa_manager->wq.lock);
+	list_for_each_entry_safe(sa_bo, tmp, &sa_manager->olist, olist) {
+		if (sa_bo->fence && !dma_fence_is_signaled(sa_bo->fence))
+			live++;
+		loonggpu_sa_bo_remove_locked(sa_bo);
+		freed++;
+	}
+	/* try_alloc()/try_free() index from the hole; the list is empty now. */
+	sa_manager->hole = &sa_manager->olist;
+	spin_unlock(&sa_manager->wq.lock);
+
+	if (unsignaled)
+		*unsignaled = live;
+	return freed;
 }
 
 int loonggpu_sa_bo_new(struct loonggpu_sa_manager *sa_manager,
@@ -234,9 +241,12 @@ int loonggpu_sa_bo_new(struct loonggpu_sa_manager *sa_manager,
 {
 	struct dma_fence *fences[LOONGGPU_SA_NUM_FENCE_LISTS];
 	unsigned tries[LOONGGPU_SA_NUM_FENCE_LISTS];
-	unsigned count;
 	int i, r;
-	signed long t;
+	if (!sa_bo)
+		return -EINVAL;
+	*sa_bo = NULL;
+	if (!size || !align || !is_power_of_2(align))
+		return -EINVAL;
 
 	if (WARN_ON_ONCE(align > sa_manager->align))
 		return -EINVAL;
@@ -266,30 +276,16 @@ int loonggpu_sa_bo_new(struct loonggpu_sa_manager *sa_manager,
 				return 0;
 			}
 
-			/* see if we can skip over some allocations */
+			/* Try to skip over the allocations in front of the hole. */
 		} while (loonggpu_sa_bo_next_hole(sa_manager, fences, tries));
 
-		for (i = 0, count = 0; i < LOONGGPU_SA_NUM_FENCE_LISTS; ++i)
-			if (fences[i])
-				fences[count++] = dma_fence_get(fences[i]);
-
-		if (count) {
-			spin_unlock(&sa_manager->wq.lock);
-			t = dma_fence_wait_any_timeout(fences, count, false,
-						       MAX_SCHEDULE_TIMEOUT,
-						       NULL);
-			for (i = 0; i < count; ++i)
-				dma_fence_put(fences[i]);
-
-			r = (t > 0) ? 0 : t;
-			spin_lock(&sa_manager->wq.lock);
-		} else {
-			/* if we have nothing to wait for block */
-			r = wait_event_interruptible_locked(
-				sa_manager->wq,
-				loonggpu_sa_event(sa_manager, size, align)
-			);
-		}
+		/* An error-completed job can retain its SA storage until a proven
+		 * quiesce, and many callers hold BO reservations while they wait,
+		 * so blocking here can park recovery behind those same
+		 * reservations for good.  Exhaustion is admission backpressure,
+		 * never completion evidence: report it and let the caller unwind
+		 * before it arms a scheduler job. */
+		r = -ENOSPC;
 
 	} while (!r);
 
@@ -330,9 +326,14 @@ void loonggpu_sa_bo_dump_debug_info(struct loonggpu_sa_manager *sa_manager,
 				  struct seq_file *m)
 {
 	struct loonggpu_sa_bo *i;
+	unsigned total = 0, unsignaled = 0, free_bytes = 0, used_bytes = 0;
 
 	spin_lock(&sa_manager->wq.lock);
 	list_for_each_entry(i, &sa_manager->olist, olist) {
+		total++;
+		used_bytes += i->eoffset - i->soffset;
+		if (i->fence && !dma_fence_is_signaled(i->fence))
+			unsignaled++;
 		uint64_t soffset = i->soffset + sa_manager->gpu_addr;
 		uint64_t eoffset = i->eoffset + sa_manager->gpu_addr;
 		if (&i->olist == sa_manager->hole) {
@@ -343,12 +344,22 @@ void loonggpu_sa_bo_dump_debug_info(struct loonggpu_sa_manager *sa_manager,
 		seq_printf(m, "[0x%010llx 0x%010llx] size %8lld",
 			   soffset, eoffset, eoffset - soffset);
 
+		/*
+		 * Whether the fence has signalled tells the two reasons an
+		 * allocation can fail apart: a pool whose blocks are waiting on
+		 * fences that will still signal, and a pool pinned by the epoch a
+		 * reset removed.
+		 */
 		if (i->fence)
-			seq_printf(m, " protected by 0x%016llx on context %llu",
-				   (u64)i->fence->seqno, i->fence->context);
+			seq_printf(m, " protected by 0x%016llx on context %llu%s",
+				   (u64)i->fence->seqno, i->fence->context,
+				   dma_fence_is_signaled(i->fence) ? " signalled" : "");
 
 		seq_printf(m, "\n");
 	}
+	free_bytes = sa_manager->size - used_bytes;
+	seq_printf(m, "summary: %u block(s) of %u bytes; %u used, %u free; %u waiting on an unsignalled fence\n",
+		   total, sa_manager->size, used_bytes, free_bytes, unsignaled);
 	spin_unlock(&sa_manager->wq.lock);
 }
 #endif

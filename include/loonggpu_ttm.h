@@ -110,7 +110,13 @@ void loonggpu_ttm_fini(struct loonggpu_device *adev);
 void loonggpu_ttm_set_buffer_funcs_status(struct loonggpu_device *adev,
 					bool enable);
 
-int loonggpu_copy_buffer(struct loonggpu_ring *ring, uint64_t src_offset,
+/*
+ * Caller holds both BO reservations through acceptance: offsets alone do not
+ * identify the storage owners of an asynchronous copy.
+ */
+int loonggpu_copy_buffer(struct loonggpu_ring *ring,
+		       struct loonggpu_bo *src_bo, struct loonggpu_bo *dst_bo,
+		       uint64_t src_offset,
 		       uint64_t dst_offset, uint32_t byte_count,
 		       lg_dma_resv_t *resv,
 		       struct dma_fence **fence, bool direct_submit,

@@ -88,6 +88,8 @@ struct loonggpu_iv_entry {
 int loonggpu_ih_ring_init(struct loonggpu_device *adev, unsigned ring_size,
 			bool use_bus_addr);
 void loonggpu_ih_ring_fini(struct loonggpu_device *adev);
+extern bool loonggpu_ih_trace;
+
 int loonggpu_ih_process(struct loonggpu_device *adev);
 int loonggpu_ih_wait_on_checkpoint_process_ts(struct loonggpu_device *adev,
 					    struct loonggpu_ih_ring *ih);

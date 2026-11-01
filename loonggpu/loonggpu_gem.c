@@ -1,5 +1,6 @@
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/pagemap.h>
 #include <linux/pci.h>
 #include <linux/dma-buf.h>
@@ -179,10 +180,14 @@ void loonggpu_gem_force_release(struct loonggpu_device *adev)
 int loonggpu_gem_object_open(struct drm_gem_object *obj,
 			   struct drm_file *file_priv)
 {
-	struct loonggpu_bo *abo = gem_to_loonggpu_bo(obj);
-	struct loonggpu_device *adev = loonggpu_ttm_adev(abo->tbo.bdev);
 	struct loonggpu_fpriv *fpriv = file_priv->driver_priv;
-	struct loonggpu_vm *vm = &fpriv->vm;
+
+	return loonggpu_gem_vm_open(&fpriv->vm, gem_to_loonggpu_bo(obj));
+}
+
+int loonggpu_gem_vm_open(struct loonggpu_vm *vm, struct loonggpu_bo *abo)
+{
+	struct loonggpu_device *adev = loonggpu_ttm_adev(abo->tbo.bdev);
 	struct loonggpu_bo_va *bo_va;
 	lg_dma_resv_t *bo_resv = to_dma_resv(abo);
 	lg_dma_resv_t *root_resv = to_dma_resv(vm->root.base.bo);
@@ -203,30 +208,102 @@ int loonggpu_gem_object_open(struct drm_gem_object *obj,
 	bo_va = loonggpu_vm_bo_find(vm, abo);
 	if (!bo_va) {
 		bo_va = loonggpu_vm_bo_add(adev, vm, abo);
+		if (!bo_va)
+			r = -ENOMEM;
+	} else if (bo_va->ref_count == UINT_MAX) {
+		r = -EOVERFLOW;
 	} else {
 		++bo_va->ref_count;
 	}
 	loonggpu_bo_unreserve(abo);
-	return 0;
+	return r;
 }
 
 void loonggpu_gem_object_close(struct drm_gem_object *obj,
 			     struct drm_file *file_priv)
 {
-	struct loonggpu_bo *bo = gem_to_loonggpu_bo(obj);
-	struct loonggpu_device *adev = loonggpu_ttm_adev(bo->tbo.bdev);
 	struct loonggpu_fpriv *fpriv = file_priv->driver_priv;
-	struct loonggpu_vm *vm = &fpriv->vm;
+
+	loonggpu_gem_vm_close(&fpriv->vm, gem_to_loonggpu_bo(obj));
+}
+
+/*
+ * Take a buffer's mapping out of the page tables once its last reference in
+ * this VM is gone.
+ *
+ * Removing the mapping is not optional, because nothing else will ever do it:
+ * the backing store is freed by TTM either way, and a PTE that still points
+ * there is a translation into somebody else's pages.  It is a separate function
+ * so the reservation-failure path can run it under a smaller reservation.
+ *
+ * The caller holds the VM root BO's reservation (that is what serialises
+ * page-table updates) and, normally, the buffer's as well.
+ */
+static void loonggpu_gem_vm_close_mapping(struct loonggpu_device *adev,
+					  struct loonggpu_vm *vm,
+					  struct loonggpu_bo *bo)
+{
+	struct loonggpu_bo_va *bo_va;
+	struct dma_fence *fence = NULL;
+	int r;
+
+	bo_va = loonggpu_vm_bo_find(vm, bo);
+	if (!bo_va || --bo_va->ref_count)
+		return;
+
+	loonggpu_vm_bo_rmv(adev, bo_va);
+
+	/*
+	 * A device that cannot submit cannot clear anything either: the clear
+	 * would queue a VM job whose flush waits for a fence word the CP never
+	 * writes, once per closing buffer.  The page tables go away with the VM
+	 * anyway, so the freed-mapping bookkeeping is dropped here instead.
+	 */
+	if (!loonggpu_vm_ready(vm) || loonggpu_device_cannot_submit(adev))
+		return;
+
+	r = loonggpu_vm_clear_freed(adev, vm, &fence);
+	if (unlikely(r))
+		dev_err(adev->dev,
+			"failed to clear page tables on GEM object close (%d)\n",
+			r);
+
+	if (fence) {
+		loonggpu_bo_fence(bo, fence, true);
+		dma_fence_put(fence);
+	}
+}
+
+void loonggpu_gem_vm_close(struct loonggpu_vm *vm, struct loonggpu_bo *bo)
+{
+	struct loonggpu_device *adev = loonggpu_ttm_adev(bo->tbo.bdev);
 
 	struct loonggpu_bo_list_entry vm_pd;
 	struct list_head list, duplicates;
 	struct ttm_validate_buffer tv;
 	struct ww_acquire_ctx ticket;
-	struct loonggpu_bo_va *bo_va;
 	int r;
 
 	INIT_LIST_HEAD(&list);
 	INIT_LIST_HEAD(&duplicates);
+
+	/*
+	 * Order the unmap below after the work that reads this buffer.
+	 *
+	 * The PTEs are cleared a few lines down, and from that moment a fetch the
+	 * pipe still has in flight faults instead of returning data.  Nothing
+	 * else waits for the submission fences here: they are attached to the
+	 * object at DMA_RESV_USAGE_BOOKKEEP by ttm_eu_fence_buffer_objects(),
+	 * and a wait at READ or WRITE does not return BOOKKEEP fences.
+	 *
+	 * The wait comes before the buffers are reserved, because it must not be
+	 * held under the object's own reservation lock (see
+	 * loonggpu_bo_wait_gpu_done()).  A device that cannot submit cannot
+	 * finish this buffer's work either, so there the wait could only run out
+	 * its bound, once per closed buffer, and the teardown is done locally.
+	 */
+	if (!loonggpu_device_cannot_submit(adev))
+		loonggpu_bo_wait_gpu_done(bo, "gem close");
 
 	tv.bo = &bo->tbo;
 	lg_ttm_validate_buffer_set_shared(&tv, true);
@@ -236,29 +313,34 @@ void loonggpu_gem_object_close(struct drm_gem_object *obj,
 
 	r = lg_ttm_eu_reserve_buffers(&ticket, &list, false, &duplicates, false);
 	if (r) {
-		dev_err(adev->dev, "leaking bo va because "
-			"we fail to reserve bo (%d)\n", r);
-		return;
-	}
-	bo_va = loonggpu_vm_bo_find(vm, bo);
-	if (bo_va && --bo_va->ref_count == 0) {
-		loonggpu_vm_bo_rmv(adev, bo_va);
+		int first = r;
 
-		if (loonggpu_vm_ready(vm)) {
-			struct dma_fence *fence = NULL;
-
-			r = loonggpu_vm_clear_freed(adev, vm, &fence);
-			if (unlikely(r)) {
-				dev_err(adev->dev, "failed to clear page "
-					"tables on GEM object close (%d)\n", r);
-			}
-
-			if (fence) {
-				loonggpu_bo_fence(bo, fence, true);
-				dma_fence_put(fence);
-			}
+		/*
+		 * Giving up here leaves the mapping in the page tables for good,
+		 * and nothing ever reports it.  Removing the mapping does not
+		 * need the buffer's reservation - loonggpu_bo_wait_gpu_done()
+		 * above already waited for every fence the buffer carries, and
+		 * TTM defers the free until they signal - it needs the page
+		 * directory's, because that is what serialises page-table
+		 * updates.  So retry with the PD alone instead of leaking.
+		 */
+		INIT_LIST_HEAD(&list);
+		INIT_LIST_HEAD(&duplicates);
+		loonggpu_vm_get_pd_bo(vm, &list, &vm_pd);
+		r = lg_ttm_eu_reserve_buffers(&ticket, &list, false,
+					      &duplicates, false);
+		if (r) {
+			dev_err(adev->dev,
+				"leaking bo va: neither the buffer (%d) nor the page directory (%d) could be reserved\n",
+				first, r);
+			return;
 		}
+		dev_warn_ratelimited(adev->dev,
+				     "closed a buffer mapping without reserving the buffer itself (%d)\n",
+				     first);
 	}
+
+	loonggpu_gem_vm_close_mapping(adev, vm, bo);
 	ttm_eu_backoff_reservation(&ticket, &list);
 }
 
@@ -278,6 +360,15 @@ int loonggpu_gem_create_ioctl(struct drm_device *dev, void *data,
 	struct drm_gem_object *gobj;
 	uint32_t handle;
 	int r;
+
+	/*
+	 * Allocation is not gated on the device being usable.  Refusing while the
+	 * device is marked not working would replace a hang with an error, but
+	 * the compositor allocates during start-up and cannot recover from
+	 * -ENODEV: a client that hangs can be killed, a compositor that dies
+	 * leaves no desktop.  The wait that has to be bounded is TTM's, not this
+	 * ioctl.
+	 */
 
 	/* reject DOORBELLs until userspace code to use it is available */
 	if (args->in.domains & LOONGGPU_GEM_DOMAIN_DOORBELL)
@@ -305,7 +396,16 @@ int loonggpu_gem_create_ioctl(struct drm_device *dev, void *data,
 			|| !adev->zip_meta.ready))
 		return -EINVAL;
 
-	size = roundup(size, PAGE_SIZE);
+	/*
+	 * Round up without wrapping.  bo_size is a fully user-controlled u64:
+	 * roundup(0xffff...f001, PAGE_SIZE) wraps to 0 and would hand the
+	 * allocator a zero-page BO instead of failing the ioctl.
+	 */
+	if (check_add_overflow(size, (uint64_t)PAGE_SIZE - 1, &size))
+		return -EINVAL;
+	size &= ~((uint64_t)PAGE_SIZE - 1);
+	if (!size)
+		return -EINVAL;
 
 	if (flags & LOONGGPU_GEM_CREATE_VM_ALWAYS_VALID) {
 		r = loonggpu_bo_reserve(vm->root.base.bo, false);
@@ -363,7 +463,7 @@ int loonggpu_gem_userptr_ioctl(struct drm_device *dev, void *data,
 	if (!(args->flags & LOONGGPU_GEM_USERPTR_READONLY) &&
 	     !(args->flags & LOONGGPU_GEM_USERPTR_REGISTER)) {
 
-		/* if we want to write to it we must install a MMU notifier */
+		/* Writing to the buffer requires an MMU notifier. */
 		return -EACCES;
 	}
 
@@ -558,14 +658,14 @@ out:
 }
 
 /**
- * loonggpu_gem_va_update_vm -update the bo_va in its VM
+ * loonggpu_gem_va_update_vm - publish this VM's page-directory tree
  *
  * @adev: loonggpu_device pointer
  * @vm: vm to update
- * @bo_va: bo_va to update
- * @operation: map, unmap or clear
+ * @bo_va: the mapping the caller changed; unused here
+ * @operation: the VA operation; unused here
  *
- * Update the bo_va directly after setting its address. Errors are not
+ * The PTEs were written by the ioctl that changed the mapping.  Errors are not
  * vital here, so they are not reported back to userspace.
  */
 static void loonggpu_gem_va_update_vm(struct loonggpu_device *adev,
@@ -578,20 +678,32 @@ static void loonggpu_gem_va_update_vm(struct loonggpu_device *adev,
 	if (!loonggpu_vm_ready(vm))
 		return;
 
-	r = loonggpu_vm_clear_freed(adev, vm, NULL);
-	if (r)
-		goto error;
-
-	if (operation == LOONGGPU_VA_OP_MAP ||
-	    operation == LOONGGPU_VA_OP_REPLACE) {
-		r = loonggpu_vm_bo_update(adev, bo_va, false);
-		if (r)
-			goto error;
+	/*
+	 * Nothing to update on a device that cannot submit, and no error worth
+	 * reporting either: the function is void and the VA ioctl has already
+	 * returned success, so an attempt could only produce one -EAGAIN per
+	 * page-table update while the device is offline.  Say it once.
+	 */
+	if (loonggpu_device_cannot_submit(adev)) {
+		dev_info_ratelimited(adev->dev,
+				     "VA update for pid %d (%s) skipped: the device is not admitting submissions right now (state %d, in_gpu_reset %d) and cannot run page-table work; the mapping lives in the VM lists and is refreshed when admission reopens\n",
+				     current->pid, current->comm,
+				     atomic_read(&adev->admission_state),
+				     READ_ONCE(adev->in_gpu_reset));
+		return;
 	}
 
-	r = loonggpu_vm_update_directories(adev, vm);
+	/*
+	 * The page tables for this operation were written by the ioctl, which is
+	 * where a failure has a caller to report to and where the rollback
+	 * lives, and the ranges queued for clearing were flushed before it ran.
+	 * What is left to publish is the directory tree, so the parameters are
+	 * unused on purpose.
+	 */
+	(void)bo_va;
+	(void)operation;
 
-error:
+	r = loonggpu_vm_update_directories(adev, vm);
 	if (r && r != -ERESTARTSYS)
 		DRM_ERROR("Couldn't update BO_VA (%d)\n", r);
 }
@@ -616,15 +728,21 @@ int loonggpu_gem_va_ioctl(struct drm_device *dev, void *data,
 	struct ww_acquire_ctx ticket;
 	struct list_head list, duplicates;
 	uint64_t va_flags;
+	u64 vm_size, tmp;
 	int r = 0;
 
 	if (adev->family_type == CHIP_NO_GPU)
 		return 0;
 
-	if (args->va_address < LOONGGPU_VA_RESERVED_SIZE) {
+	/*
+	 * The floor is a module parameter, 1 MiB by default.  Setting it to 0
+	 * lets a client map VA 0, which is what tells an address-0 fault record
+	 * apart from a report that carries no address at all.
+	 */
+	if (args->va_address < loonggpu_va_floor()) {
 		dev_dbg(&adev->pdev->dev,
 			"va_address 0x%LX is in reserved area 0x%LX\n",
-			args->va_address, LOONGGPU_VA_RESERVED_SIZE);
+			args->va_address, loonggpu_va_floor());
 		return -EINVAL;
 	}
 
@@ -639,17 +757,64 @@ int loonggpu_gem_va_ioctl(struct drm_device *dev, void *data,
 
 	args->va_address &= LOONGGPU_VA_HOLE_MASK;
 
+	/*
+	 * Hole masking turns a high canonical address into its low linear
+	 * form, which can land on 0 (va_address == LOONGGPU_VA_HOLE_END) or
+	 * otherwise inside the reserved bottom, and the exclusive end can end
+	 * up past the device VA limit.  Re-check both after masking so MAP,
+	 * REPLACE and CLEAR share one range contract.
+	 */
+	if (args->va_address < loonggpu_va_floor()) {
+		dev_dbg(&adev->pdev->dev,
+			"va_address 0x%llX aliases into reserved area 0x%llX after hole masking\n",
+			args->va_address, loonggpu_va_floor());
+		return -EINVAL;
+	}
+
+	vm_size = adev->vm_manager.max_pfn * LOONGGPU_GPU_PAGE_SIZE;
+	if (check_add_overflow(args->va_address, args->map_size, &tmp) ||
+	    tmp > vm_size) {
+		dev_dbg(&adev->pdev->dev,
+			"va range 0x%llX+0x%llX outside the device VA space (max 0x%llX)\n",
+			args->va_address, args->map_size, vm_size);
+		return -EINVAL;
+	}
+
 	if ((args->flags & ~valid_flags) && (args->flags & ~prt_flags)) {
 		dev_dbg(&adev->pdev->dev, "invalid flags combination 0x%08X\n",
 			args->flags);
 		return -EINVAL;
 	}
 
+	/*
+	 * The operations do not share one range contract.  MAP, REPLACE and
+	 * CLEAR turn @map_size into an inclusive end (va_address + map_size - 1),
+	 * so the size has to be non-zero and both fields page aligned; UNMAP
+	 * names one mapping by its start address and carries size 0, so it is
+	 * checked for alignment only.  This is the last check before anything is
+	 * reserved.
+	 */
 	switch (args->operation) {
 	case LOONGGPU_VA_OP_MAP:
-	case LOONGGPU_VA_OP_UNMAP:
-	case LOONGGPU_VA_OP_CLEAR:
 	case LOONGGPU_VA_OP_REPLACE:
+	case LOONGGPU_VA_OP_CLEAR:
+		if (!args->map_size ||
+		    (args->map_size & LOONGGPU_GPU_PAGE_MASK) ||
+		    (args->va_address & LOONGGPU_GPU_PAGE_MASK)) {
+			dev_dbg(&adev->pdev->dev,
+				"op %d needs a page-aligned non-zero range (va 0x%llX size 0x%llX)\n",
+				args->operation, args->va_address,
+				args->map_size);
+			return -EINVAL;
+		}
+		break;
+	case LOONGGPU_VA_OP_UNMAP:
+		if (args->va_address & LOONGGPU_GPU_PAGE_MASK) {
+			dev_dbg(&adev->pdev->dev,
+				"unmap needs a page-aligned address (va 0x%llX)\n",
+				args->va_address);
+			return -EINVAL;
+		}
 		break;
 	default:
 		dev_dbg(&adev->pdev->dev, "unsupported operation %d\n",
@@ -692,6 +857,16 @@ int loonggpu_gem_va_ioctl(struct drm_device *dev, void *data,
 		bo_va = NULL;
 	}
 
+	/*
+	 * The ranges this VM has queued for clearing are written before the
+	 * operation that may reuse them: a clear that ran after MAP or REPLACE
+	 * had written their page tables could wipe a PTE the same ioctl had just
+	 * installed.  The directory update after the switch publishes the rest.
+	 */
+	r = loonggpu_vm_clear_freed(adev, &fpriv->vm, NULL);
+	if (r)
+		goto error_backoff;
+
 	switch (args->operation) {
 	case LOONGGPU_VA_OP_MAP:
 		r = loonggpu_vm_alloc_pts(adev, bo_va->base.vm, args->va_address,
@@ -703,6 +878,37 @@ int loonggpu_gem_va_ioctl(struct drm_device *dev, void *data,
 		r = loonggpu_vm_bo_map(adev, bo_va, args->va_address,
 				     args->offset_in_bo, args->map_size,
 				     va_flags);
+		if (r)
+			break;
+
+		/*
+		 * Write the page tables for this mapping now.
+		 *
+		 * loonggpu_vm_bo_map() only records the mapping, in bo_va->invalids;
+		 * the PTEs are written by loonggpu_vm_update_ptes(), which is
+		 * reached from loonggpu_vm_bo_update().  Without that call a mapping
+		 * created here stays unwritten until some later submission happens
+		 * to validate it, so a client that maps and then rings the doorbell
+		 * hands the firmware an address whose page tables do not exist yet.
+		 *
+		 * Going through loonggpu_vm_update_ptes() also bumps vm->pt_gen,
+		 * which the doorbell path's wait and invalidation key on.
+		 */
+		r = loonggpu_vm_bo_update(adev, bo_va, false);
+		if (r) {
+			/*
+			 * The mapping is already in vm->va but its page tables were
+			 * not written.  Leaving it there is what kills the device:
+			 * userspace sees the map fail and releases the VA range, the
+			 * range is handed out again, and the next GEM_VA MAP
+			 * collides with this orphan entry and is refused - or the GPU
+			 * touches a VA whose PTE was never written and faults in a
+			 * way a graphics VM cannot resolve.  Roll the mapping back so
+			 * the failure is complete and userspace reports an allocation
+			 * failure instead of a mapping it cannot use.
+			 */
+			loonggpu_vm_bo_unmap(adev, bo_va, args->va_address);
+		}
 		break;
 	case LOONGGPU_VA_OP_UNMAP:
 		r = loonggpu_vm_bo_unmap(adev, bo_va, args->va_address);
@@ -723,6 +929,29 @@ int loonggpu_gem_va_ioctl(struct drm_device *dev, void *data,
 		r = loonggpu_vm_bo_replace_map(adev, bo_va, args->va_address,
 					     args->offset_in_bo, args->map_size,
 					     va_flags);
+		if (r)
+			break;
+
+		/*
+		 * REPLACE records the new mapping the way MAP does
+		 * (loonggpu_vm_bo_replace_map() clears and re-inserts, so the PTEs
+		 * are stale until an update runs), so it needs the same treatment:
+		 * write the page tables here rather than rely on a later
+		 * submission, so a client that replaces and then rings the
+		 * user-queue doorbell hands the firmware an address whose tables
+		 * exist.  This also bumps vm->pt_gen, which the doorbell path's
+		 * wait and invalidation key on.
+		 */
+		r = loonggpu_vm_bo_update(adev, bo_va, false);
+		if (r) {
+			/*
+			 * Same rollback as MAP: loonggpu_vm_bo_replace_map() left
+			 * the mapping in vm->va with stale page tables, and a stale
+			 * entry userspace believes it released collides with the
+			 * next MAP for the range.
+			 */
+			loonggpu_vm_bo_unmap(adev, bo_va, args->va_address);
+		}
 		break;
 	default:
 		break;
@@ -916,10 +1145,10 @@ static int loonggpu_debugfs_gem_info(struct seq_file *m, void *data)
 		struct task_struct *task;
 
 		/*
-		 * Although we have a valid reference on file->pid, that does
-		 * not guarantee that the task_struct who called get_pid() is
-		 * still alive (e.g. get_pid(current) => fork() => exit()).
-		 * Therefore, we need to protect this ->comm access using RCU.
+		 * A valid reference on file->pid does not guarantee that the
+		 * task_struct which called get_pid() is still alive (e.g.
+		 * get_pid(current) => fork() => exit()), so ->comm is read
+		 * under RCU.
 		 */
 		rcu_read_lock();
 		task = pid_task(file->pid, PIDTYPE_PID);

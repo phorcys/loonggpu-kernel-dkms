@@ -19,15 +19,12 @@ static uint32_t xdma_cb_rptr_offset = 0;
 
 /*
  * xDMA
- * LOONGGPU has an asynchronous DMA engine called xDMA.
- * The engine is used for buffer moving.
  *
- * The programming model is very similar to the CP
- * (ring buffer, IBs, etc.), but xDMA has it's own
- * packet format. xDMA supports copying data, writing
- * embedded data, solid fills, and a number of other
- * things.  It also has support for tiling/detiling of
- * buffers.
+ * LOONGGPU has an asynchronous DMA engine called xDMA, used for buffer moving.
+ *
+ * The programming model is very similar to the CP (ring buffer, IBs, etc.), but
+ * xDMA has its own packet format.  It supports copying data, writing embedded
+ * data, solid fills, and tiling/detiling of buffers.
  */
 
 /**
@@ -35,7 +32,7 @@ static uint32_t xdma_cb_rptr_offset = 0;
  *
  * @ring: loonggpu ring pointer
  *
- * Get the current rptr from the hardware ().
+ * Get the current rptr from the hardware.
  */
 static u64 xdma_ring_get_rptr(struct loonggpu_ring *ring)
 {
@@ -47,7 +44,7 @@ static u64 xdma_ring_get_rptr(struct loonggpu_ring *ring)
  *
  * @ring: loonggpu ring pointer
  *
- * Get the current wptr from the hardware ().
+ * Get the current wptr from the hardware.
  */
 static u64 xdma_ring_get_wptr(struct loonggpu_ring *ring)
 {
@@ -61,7 +58,7 @@ static u64 xdma_ring_get_wptr(struct loonggpu_ring *ring)
  *
  * @ring: loonggpu ring pointer
  *
- * Write the wptr back to the hardware ().
+ * Write the wptr back to the hardware.
  */
 static void xdma_ring_set_wptr(struct loonggpu_ring *ring)
 {
@@ -84,13 +81,13 @@ static void xdma_ring_insert_nop(struct loonggpu_ring *ring, u32 count)
  * @ring: loonggpu ring pointer
  * @ib: IB object to schedule
  *
- * Schedule an IB in the DMA ring  .
+ * Schedule an IB in the DMA ring.
  */
 static void xdma_ring_emit_ib(struct loonggpu_ring *ring,
 				   struct loonggpu_ib *ib,
 				   unsigned vmid, bool ctx_switch)
 {
-	if (ring->adev->family_type == CHIP_LG100) 
+	if (ring->adev->family_type == CHIP_LG100)
 		loonggpu_ring_write(ring, GSPKT(GSPKT_INDIRECT, 3));
 	else if (ring->adev->family_type == CHIP_LG200 ||
 		 ring->adev->family_type == CHIP_LG210)
@@ -111,7 +108,7 @@ static void xdma_ring_emit_ib(struct loonggpu_ring *ring,
  *
  * Add a DMA fence packet to the ring to write
  * the fence seq number and DMA trap packet to generate
- * an interrupt if needed  .
+ * an interrupt if needed.
  */
 static void xdma_ring_emit_fence(struct loonggpu_ring *ring, u64 addr, u64 seq,
 				      unsigned flags)
@@ -149,7 +146,7 @@ static void xdma_ring_emit_fence(struct loonggpu_ring *ring, u64 addr, u64 seq,
  *
  * @adev: loonggpu_device pointer
  *
- * Stop the gfx async dma ring buffers  .
+ * Stop the gfx async dma ring buffers.
  */
 static void xdma_gfx_stop(struct loonggpu_device *adev)
 {
@@ -170,7 +167,7 @@ static void xdma_gfx_stop(struct loonggpu_device *adev)
  * @adev: loonggpu_device pointer
  * @enable: enable/disable the DMA MEs.
  *
- * Halt or unhalt the async dma engines  .
+ * Halt or unhalt the async dma engines.
  */
 static void xdma_enable(struct loonggpu_device *adev, bool enable)
 {
@@ -184,7 +181,7 @@ static void xdma_enable(struct loonggpu_device *adev, bool enable)
  *
  * @adev: loonggpu_device pointer
  *
- * Set up the gfx DMA ring buffers and enable them  .
+ * Set up the gfx DMA ring buffers and enable them.
  * Returns 0 for success, error for failure.
  */
 static int xdma_gfx_resume(struct loonggpu_device *adev)
@@ -239,7 +236,7 @@ static int xdma_gfx_resume(struct loonggpu_device *adev)
 	xdma_enable(adev, true);
 
 	for (i = 0; i < adev->xdma.num_instances; i++) {
-
+		ring = &adev->xdma.instance[i].ring;
 		if (adev->mman.buffer_funcs_ring == ring)
 			loonggpu_ttm_set_buffer_funcs_status(adev, true);
 	}
@@ -252,14 +249,14 @@ static int xdma_gfx_resume(struct loonggpu_device *adev)
  *
  * @adev: loonggpu_device pointer
  *
- * Set up the DMA engines and enable them  .
+ * Set up the DMA engines and enable them.
  * Returns 0 for success, error for failure.
  */
 static int xdma_start(struct loonggpu_device *adev)
 {
 	int r;
 
-	/* disable xdma engine before programing it */
+	/* Disable the engine before programming it. */
 	xdma_enable(adev, false);
 
 	/* start the gfx rings and rlc compute queues */
@@ -276,7 +273,7 @@ static int xdma_start(struct loonggpu_device *adev)
  * @ring: loonggpu_ring structure holding ring information
  *
  * Test the DMA engine by writing using it to write an
- * value to memory.  .
+ * value to memory..
  * Returns 0 for success, error for failure.
  */
 static int xdma_ring_test_ring(struct loonggpu_ring *ring)
@@ -298,14 +295,14 @@ static int xdma_ring_test_ring(struct loonggpu_ring *ring)
 	tmp = 0xCAFEDEAD;
 	adev->wb.wb[index] = cpu_to_le32(tmp);
 
-	r = loonggpu_ring_alloc(ring, 4);
+	r = loonggpu_ring_alloc(ring, 4, LOONGGPU_EMIT_DIRECT);
 	if (r) {
 		DRM_ERROR("loonggpu: dma failed to lock ring %d (%d).\n", ring->idx, r);
 		loonggpu_device_wb_free(adev, index);
 		return r;
 	}
 
-	if (adev->family_type == CHIP_LG100) 
+	if (adev->family_type == CHIP_LG100)
 		loonggpu_ring_write(ring, GSPKT(GSPKT_WRITE, 3) | WRITE_DST_SEL(1) | WRITE_WAIT);
 	else if (adev->family_type == CHIP_LG200 ||
 		 adev->family_type == CHIP_LG210)
@@ -316,7 +313,11 @@ static int xdma_ring_test_ring(struct loonggpu_ring *ring)
 	loonggpu_ring_write(ring, lower_32_bits(gpu_addr));
 	loonggpu_ring_write(ring, upper_32_bits(gpu_addr));
 	loonggpu_ring_write(ring, 0xDEADBEEF);
-	loonggpu_ring_commit(ring);
+	r = loonggpu_ring_commit(ring);
+	if (r) {
+		loonggpu_device_wb_free(adev, index);
+		return r;
+	}
 
 	for (i = 0; i < 4 * adev->usec_timeout; i++) {
 		tmp = le32_to_cpu(adev->wb.wb[index]);
@@ -343,7 +344,7 @@ static int xdma_ring_test_ring(struct loonggpu_ring *ring)
  *
  * @ring: loonggpu_ring structure holding ring information
  *
- * Test a simple IB in the DMA ring  .
+ * Test a simple IB in the DMA ring.
  * Returns 0 on success, error on failure.
  */
 static int xdma_ring_test_ib(struct loonggpu_ring *ring, long timeout)
@@ -366,13 +367,13 @@ static int xdma_ring_test_ib(struct loonggpu_ring *ring, long timeout)
 	tmp = 0xCAFEDEAD;
 	adev->wb.wb[index] = cpu_to_le32(tmp);
 	memset(&ib, 0, sizeof(ib));
-	r = loonggpu_ib_get(adev, NULL, 256, &ib);
+	r = loonggpu_ib_get_for_test(adev, 256, &ib);
 	if (r) {
 		DRM_ERROR("loonggpu: failed to get ib (%ld).\n", r);
 		goto err0;
 	}
 
-	if (adev->family_type == CHIP_LG100) 
+	if (adev->family_type == CHIP_LG100)
 		ib.ptr[0] = GSPKT(GSPKT_WRITE, 3) | WRITE_DST_SEL(1) | WRITE_WAIT;
 	else if (adev->family_type == CHIP_LG200 ||
 		 adev->family_type == CHIP_LG210)
@@ -421,7 +422,7 @@ err0:
  *
  * @ring: loonggpu_ring structure holding ring information
  *
- * Test a simple xdma in the DMA ring  .
+ * Test a simple xdma in the DMA ring.
  * Returns 0 on success, error on failure.
  */
 static int xdma_ring_test_xdma(struct loonggpu_ring *ring, long timeout)
@@ -448,7 +449,12 @@ static int xdma_ring_test_xdma(struct loonggpu_ring *ring, long timeout)
 
 void xdma_ring_test_xdma_loop(struct loonggpu_ring *ring, long timeout)
 {
+	int lease = loonggpu_ring_test_begin(ring);
+
+	if (lease < 0)
+		return;
 	xdma_set_pte_pde_test(ring, timeout);
+	loonggpu_ring_test_end(ring, lease);
 }
 
 /**
@@ -484,10 +490,7 @@ static void xdma_vm_copy_pte(struct loonggpu_ib *ib,
 		height = height * 2;
 	}
 
-	/*XDMA COPY
-	 * L2L : 1<<24
-	 * RGBA16 : 1<<8
-	 * */
+	/* XDMA copy: L2L is 1 << 24, RGBA16 is 1 << 8. */
 	if (adev->family_type == CHIP_LG100)
 		ib->ptr[ib->length_dw++] = GSPKT(GSPKT_XDMA_COPY, 8) | (0x1 << 24) | (1 << 8);
 	else if (adev->family_type == CHIP_LG200 ||
@@ -552,11 +555,10 @@ static void xdma_vm_set_pte_pde(struct loonggpu_ib *ib, u64 pe,
 		height = height * 2;
 	}
 
-	/*XDMA COPY
-	 * MEMSET : 7 << 24
-	 * RGBA16 : 1 << 8
-	 * 16K pf : 3 << 28
-	 * */
+	/*
+	 * XDMA copy: MEMSET is 7 << 24, RGBA16 is 1 << 8, and 16K pages add
+	 * 3 << 28.
+	 */
 	if (adev->family_type == CHIP_LG100)
 #ifdef LG_VM_PAGE_SIZE_4K
 		ib->ptr[ib->length_dw++] = GSPKT(GSPKT_XDMA_COPY, 8) | (0x7 << 24) | (1 << 8) | (1 << 28);
@@ -607,7 +609,7 @@ static void xdma_ring_pad_ib(struct loonggpu_ring *ring, struct loonggpu_ib *ib)
 	int i;
 	uint32_t pkt_nop_op = 0;
 
-	if (ring->adev->family_type == CHIP_LG100) 
+	if (ring->adev->family_type == CHIP_LG100)
 		pkt_nop_op = GSPKT_NOP;
 	else if (ring->adev->family_type == CHIP_LG200 ||
 		 ring->adev->family_type == CHIP_LG210)
@@ -625,7 +627,7 @@ static void xdma_ring_pad_ib(struct loonggpu_ring *ring, struct loonggpu_ib *ib)
  *
  * @ring: loonggpu_ring pointer
  *
- * Make sure all previous operations are completed ().
+ * Make sure all previous operations are completed.
  */
 static void xdma_ring_emit_pipeline_sync(struct loonggpu_ring *ring)
 {
@@ -671,7 +673,7 @@ static void xdma_ring_emit_vm_flush(struct loonggpu_ring *ring,
 static void xdma_ring_emit_wreg(struct loonggpu_ring *ring,
 				     u32 reg, u32 val)
 {
-	if (ring->adev->family_type == CHIP_LG100) 
+	if (ring->adev->family_type == CHIP_LG100)
 		loonggpu_ring_write(ring, GSPKT(GSPKT_WRITE, 2) | WRITE_DST_SEL(0) | WRITE_WAIT);
 	else if (ring->adev->family_type == CHIP_LG200 ||
 		 ring->adev->family_type == CHIP_LG210)
@@ -804,7 +806,7 @@ static int xdma_copy_pte_test(struct loonggpu_ring *ring, long timeout)
 	r = loonggpu_bo_create_kernel(ldev, size, align, domain, &bo, &gpu_addr, (void **)&cpu_ptr);
 	if (r) {
 		DRM_ERROR("xdma_copy_pte_test : loonggpu_bo_create_kernel vram error\r\n");
-		return r;
+		goto bo_free_gtt;
 	}
 
 	memset(cpu_ptr, 0x55, size);
@@ -1004,26 +1006,26 @@ static int xdma_process_trap_irq(struct loonggpu_device *adev,
 	case 0:
 		switch (queue_id) {
 		case 0:
-			loonggpu_fence_process(&adev->xdma.instance[0].ring);
+			loonggpu_fence_irq(&adev->xdma.instance[0].ring);
 			break;
 		case 1:
-			/* XXX compute */
+			/* No compute queue is registered here. */
 			break;
 		case 2:
-			/* XXX compute */
+			/* No compute queue is registered here. */
 			break;
 		}
 		break;
 	case 1:
 		switch (queue_id) {
 		case 0:
-			loonggpu_fence_process(&adev->xdma.instance[1].ring);
+			loonggpu_fence_irq(&adev->xdma.instance[1].ring);
 			break;
 		case 1:
-			/* XXX compute */
+			/* No compute queue is registered here. */
 			break;
 		case 2:
-			/* XXX compute */
+			/* No compute queue is registered here. */
 			break;
 		}
 		break;
@@ -1165,10 +1167,7 @@ static void xdma_emit_copy_buffer(struct loonggpu_ib *ib,
 		height = height * 2;
 	}
 
-	/*XDMA COPY
-	 * L2L : 1<<24
-	 * RGBA16 : 1<<8
-	 * */
+	/* XDMA copy: L2L is 1 << 24, RGBA16 is 1 << 8. */
 	if (adev->family_type == CHIP_LG100)
 		ib->ptr[ib->length_dw++] = GSPKT(GSPKT_XDMA_COPY, 8) | (0x1 << 24) | (1 << 8);
 	else if (adev->family_type == CHIP_LG200 ||
@@ -1202,7 +1201,7 @@ static void xdma_emit_copy_buffer(struct loonggpu_ib *ib,
  * @dst_offset: dst GPU address
  * @byte_count: number of bytes to xfer
  *
- * Fill GPU buffers using the DMA engine  .
+ * Fill GPU buffers using the DMA engine.
  */
 static void xdma_emit_fill_buffer(struct loonggpu_ib *ib,
 					u32 src_data,
@@ -1229,10 +1228,7 @@ static void xdma_emit_fill_buffer(struct loonggpu_ib *ib,
 		height = height * 2;
 	}
 
-	/*XDMA COPY
-	 * MEMSET : 7 <<24
-	 * RGBA8 : 0<<8
-	 * */
+	/* XDMA copy: MEMSET is 7 << 24, RGBA8 is 0 << 8. */
 	if (adev->family_type == CHIP_LG100)
 		ib->ptr[ib->length_dw++] = GSPKT(GSPKT_XDMA_COPY, 8) | (0x7 << 24) | (0 << 8);
 	else if (adev->family_type == CHIP_LG200 ||

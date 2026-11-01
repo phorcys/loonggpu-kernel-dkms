@@ -10,7 +10,16 @@
 #include "loonggpu_gtt_mgr_helper.h"
 
 #define LOONGGPU_BO_INVALID_OFFSET	LONG_MAX
-#define LOONGGPU_BO_MAX_PLACEMENTS	3
+/*
+ * Number of entries in struct loonggpu_bo::placements.  It has to cover every
+ * placement loonggpu_bo_placement_from_domain() can emit: VRAM, DOORBELL, GTT
+ * and CPU.  Several of those bits may be set at once - the ioctl accepts any
+ * combination inside LOONGGPU_GEM_DOMAIN_MASK that does not ask for DOORBELL,
+ * and VRAM | GTT is a documented combination
+ * (loonggpu_bo_get_preferred_pin_domain()) - so the array is sized for all
+ * four rather than for the common single-bit case.
+ */
+#define LOONGGPU_BO_MAX_PLACEMENTS	4
 
 struct loonggpu_bo_param {
 	unsigned long			size;
@@ -38,6 +47,14 @@ struct loonggpu_bo_va {
 
 	/* If the mappings are cleared or filled */
 	bool				cleared;
+
+	/* Set while a CPIPE user queue's ring/index mapping is live.  The
+	 * firmware fetches from this VA after CREATE, so UNMAP/REPLACE/CLEAR
+	 * must refuse to disturb it until the queue is torn down.  Protected by
+	 * the VM PD (root BO) reservation, like the rest of this structure. */
+	bool				userq_va_mapped;
+	u64				userq_va_start;
+	u64				userq_va_end;
 };
 
 struct loonggpu_bo {
@@ -170,7 +187,7 @@ static inline unsigned loonggpu_bo_ngpu_pages(struct loonggpu_bo *bo)
 
 /**
  * loonggpu_bo_mmap_offset - return mmap offset of bo
- * @bo:	loonggpu object for which we query the offset
+ * @bo:	loonggpu object whose offset is queried
  *
  * Returns mmap offset of the object.
  */
@@ -287,6 +304,7 @@ void loonggpu_bo_move_notify(struct ttm_buffer_object *bo,
 int loonggpu_bo_fault_reserve_notify(struct ttm_buffer_object *bo);
 void loonggpu_bo_fence(struct loonggpu_bo *bo, struct dma_fence *fence,
 		     bool shared);
+long loonggpu_bo_wait_gpu_done(struct loonggpu_bo *bo, const char *why);
 int loonggpu_bo_sync_wait(struct loonggpu_bo *bo, enum loonggpu_sync_mode sync_mode,
                         void *owner, bool intr, bool explicit);
 u64 loonggpu_bo_gpu_offset(struct loonggpu_bo *bo);
@@ -326,6 +344,8 @@ void loonggpu_sa_bo_manager_fini(struct loonggpu_device *adev,
 				      struct loonggpu_sa_manager *sa_manager);
 int loonggpu_sa_bo_manager_start(struct loonggpu_device *adev,
 				      struct loonggpu_sa_manager *sa_manager);
+unsigned loonggpu_sa_bo_manager_retire_all(struct loonggpu_sa_manager *sa_manager,
+					   unsigned *unsignaled);
 int loonggpu_sa_bo_new(struct loonggpu_sa_manager *sa_manager,
 		     struct loonggpu_sa_bo **sa_bo,
 		     unsigned size, unsigned align);

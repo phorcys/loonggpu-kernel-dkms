@@ -23,8 +23,8 @@
  *
  * @work: work struct pointer
  *
- * Execute scheduled GPU reset (Cayman+).
- * This function is called when the IRQ handler thinks we need a GPU reset.
+ * Execute a scheduled GPU reset.  The IRQ handler queues this work when it
+ * decides the device needs one.
  */
 static void loonggpu_irq_reset_work_func(struct work_struct *work)
 {
@@ -267,9 +267,13 @@ void loonggpu_irq_dispatch(struct loonggpu_device *adev,
 	unsigned client_id = entry->client_id;
 	unsigned src_id = entry->src_id;
 	struct loonggpu_irq_src *src;
-	int r;
+	int r = 0;
 
 	trace_loonggpu_iv(entry);
+	if (loonggpu_ih_trace)
+		dev_info_ratelimited(adev->dev,
+			 "IHIV client=%u src=%u pasid=%u vmid=%u\n",
+			 client_id, src_id, entry->pasid, entry->vmid);
 
 	if (client_id >= LOONGGPU_IH_CLIENTID_MAX) {
 		DRM_DEBUG("Invalid client_id in IV: %d\n", client_id);
@@ -320,8 +324,10 @@ int loonggpu_irq_update(struct loonggpu_device *adev,
 
 	spin_lock_irqsave(&adev->irq.lock, irqflags);
 
-	/* We need to determine after taking the lock, otherwise
-	   we might disable just enabled interrupts again */
+	/*
+	 * The state has to be sampled after taking the lock, otherwise an
+	 * interrupt enabled in between would be disabled again.
+	 */
 	if (loonggpu_irq_enabled(adev, src, type))
 		state = LOONGGPU_IRQ_STATE_ENABLE;
 	else
@@ -396,7 +402,8 @@ int loonggpu_irq_get(struct loonggpu_device *adev, struct loonggpu_irq_src *src,
  * @src: interrupt source pointer
  * @type: type of interrupt
  *
- * Enables specified type of interrupt on the specified source (all ASICs).
+ * Disables the specified type of interrupt on the specified source when its
+ * last user drops it (all ASICs).
  *
  * Returns:
  * 0 on success or error code otherwise

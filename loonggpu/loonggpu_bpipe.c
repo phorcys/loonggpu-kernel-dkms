@@ -282,9 +282,7 @@ static int bpipe_gart_bind_vram(struct loonggpu_device *adev, uint64_t offset,
 		return r;
 
 	mb();
-	/*
-	 * FIXME: vram map frequently flush gpu tlb.
-	*/
+	/* FIXME: every bind flushes the whole GPU TLB, which is costly. */
 	loonggpu_gmc_flush_gpu_tlb(adev, 0);
 	return 0;
 }
@@ -520,11 +518,143 @@ static void bpipe_drawcall_dump(struct bpipe_drawcall *dc)
 	bpipe_drawcall_dump_fillpat_color(dc);
 }
 
-int bpipe_draw_cs_copy(struct loonggpu_ring *ring,
-						struct bpipe_box *sbox,
-						struct bpipe_box *dbox,
-						struct bpipe_buffer *sbo,
-						struct bpipe_buffer *dbo)
+/*
+ * The owned copy ticket.
+ *
+ * Ownership changes at the submit boundary: once loonggpu_job_submit() returns
+ * 0 the job belongs to the scheduler, so the caller may only consume its own
+ * fence reference and translate the wait result.  Waking up is not completing -
+ * a fence that recorded an error (reset, scheduler timeout, cancelled work)
+ * must not be reported as a finished copy, and a wake-up without a terminal
+ * fence is not success either.
+ *
+ * The state is four booleans on purpose: what a caller has to know is not how
+ * the copy went, but whether the memory may go back to the allocator.
+ */
+
+void bpipe_copy_ticket_begin(struct bpipe_copy_ticket *t,
+			     struct loonggpu_bo *src, u64 src_offset,
+			     struct loonggpu_bo *dst, u64 dst_offset)
+{
+	memset(t, 0, sizeof(*t));
+	t->src = src;
+	t->dst = dst;
+	t->src_offset = src_offset;
+	t->dst_offset = dst_offset;
+	/* References first: from here on a teardown elsewhere cannot free
+	 * either object while the engine may be told to write into it. */
+	if (src) {
+		loonggpu_bo_ref(src);
+		t->held = true;
+	}
+	if (dst) {
+		loonggpu_bo_ref(dst);
+		t->held = true;
+	}
+}
+
+void bpipe_copy_ticket_note_submit(struct bpipe_copy_ticket *t)
+{
+	/* Called once the scheduler accepted the job: from this point the memory
+	 * is the hardware's until a terminal answer says otherwise. */
+	t->submitted = true;
+}
+
+/*
+ * Fold one answer from the wait into the ticket.  The arms mirror
+ * bpipe_copy_wait(): 0 is a timeout, a negative value a failed wait, a
+ * signalled fence with an error a failed copy, and only a signalled fence
+ * without one proves the engine is done.  A wake-up without a terminal fence is
+ * a missing answer, and a missing answer keeps the memory.
+ */
+void bpipe_copy_ticket_note_terminal(struct bpipe_copy_ticket *t, long wait_ret,
+				     bool signaled, int fence_error)
+{
+	if (wait_ret == 0)
+		return;			/* timed out: no terminal answer */
+	if (wait_ret < 0) {
+		t->error = true;	/* the wait itself failed */
+		return;
+	}
+	if (!signaled)
+		return;			/* no terminal fence */
+	t->finished = true;
+	t->error = fence_error != 0;
+}
+
+bool bpipe_copy_ticket_may_free(const struct bpipe_copy_ticket *t)
+{
+	if (!t)
+		return true;
+	/* Never handed to the hardware: the objects were always the caller's. */
+	if (!t->submitted)
+		return true;
+	/* Handed over: only a terminal, successful answer proves the engine has
+	 * stopped touching either buffer.  A signalled error is not that proof -
+	 * it says the copy did not complete, not that the writes stopped. */
+	return t->finished && !t->error;
+}
+
+void bpipe_copy_ticket_end(struct bpipe_copy_ticket *t)
+{
+	bool may_free;
+
+	if (!t)
+		return;
+	may_free = bpipe_copy_ticket_may_free(t);
+	if (!t->held)
+		return;			/* already released: exactly once */
+	t->held = false;
+	if (!may_free) {
+		/*
+		 * Deliberately leak both references.  Putting them back would let
+		 * the engine write through a stale translation, or the allocator
+		 * hand the same pages to the next draw; a leaked BO costs memory,
+		 * the other choice corrupts another buffer.
+		 */
+		DRM_ERROR("bpipe: copy did not reach a trusted terminal state "
+			  "(submitted=%d finished=%d error=%d); keeping both "
+			  "buffers, releasing nothing\n",
+			  t->submitted, t->finished, t->error);
+		return;
+	}
+	if (t->src)
+		loonggpu_bo_unref(&t->src);
+	if (t->dst)
+		loonggpu_bo_unref(&t->dst);
+}
+
+static int bpipe_copy_wait(struct dma_fence *f, long wait)
+{
+	int r;
+
+	if (wait == 0) {
+		DRM_ERROR("%s : dma_fence_wait_timeout timed out\r\n", __func__);
+		r = -ETIMEDOUT;
+	} else if (wait < 0) {
+		DRM_ERROR("%s : dma_fence_wait_timeout failed (%ld)\r\n", __func__, wait);
+		r = wait;
+	} else if (f->error) {
+		DRM_ERROR("%s : copy failed (%d)\r\n", __func__, f->error);
+		r = f->error;
+	} else if (!dma_fence_is_signaled(f)) {
+		DRM_ERROR("%s : copy woke without a terminal fence\r\n", __func__);
+		r = -EIO;
+	} else {
+		r = 0;
+	}
+
+	dma_fence_put(f);
+
+	return r;
+}
+
+int bpipe_draw_cs_copy_ticket(struct loonggpu_ring *ring,
+			      struct bpipe_box *sbox,
+			      struct bpipe_box *dbox,
+			      struct bpipe_buffer *sbo,
+			      struct bpipe_buffer *dbo,
+			      struct bpipe_copy_ticket *ticket)
 {
 	int r = 0;
 	struct dma_fence *f = NULL;
@@ -680,28 +810,44 @@ int bpipe_draw_cs_copy(struct loonggpu_ring *ring,
 
 	r = loonggpu_job_submit(job, &adev->bpipe.entity,
 						LOONGGPU_FENCE_OWNER_UNDEFINED, &f);
-	if (r)
-		goto job_free;
-
-	r = dma_fence_wait_timeout(f, false, msecs_to_jiffies(5000));
-	if (r == 0) {
-		DRM_ERROR("%s : dma_fence_wait_timeout timed out\r\n", __FUNCTION__);
-		r = -ETIMEDOUT;
-		goto fence_free;
-	} else if (r < 0) {
-		DRM_ERROR("%s : dma_fence_wait_timeout failed\r\n", __FUNCTION__);
-		goto fence_free;
+	if (r) {
+		/* Refused before the scheduler took it: the job is still ours. */
+		loonggpu_job_free(job);
+		return r;
 	}
 
-	dma_fence_put(f);
+	/*
+	 * Accepted: loonggpu_job_submit() pushed the job and handed ownership to
+	 * the scheduler, which may free it before this call returns, so the job
+	 * must not be freed here and the caller's own fence reference is all that
+	 * is left.  The answer goes into the ticket before that reference is
+	 * consumed, because the ticket decides afterwards whether the source and
+	 * the destination may be handed back.
+	 */
+	{
+		long wait_ret = dma_fence_wait_timeout(f, false,
+						       msecs_to_jiffies(5000));
+		bool signaled = dma_fence_is_signaled(f);
+		int fence_error = f->error;
 
-	return 0;
+		if (ticket) {
+			bpipe_copy_ticket_note_submit(ticket);
+			bpipe_copy_ticket_note_terminal(ticket, wait_ret, signaled,
+							fence_error);
+		}
+		return bpipe_copy_wait(f, wait_ret);
+	}
+}
 
-fence_free:
-	dma_fence_put(f);
-job_free:
-	loonggpu_job_free(job);
-	return r;
+int bpipe_draw_cs_copy(struct loonggpu_ring *ring,
+						struct bpipe_box *sbox,
+						struct bpipe_box *dbox,
+						struct bpipe_buffer *sbo,
+						struct bpipe_buffer *dbo)
+{
+	/* Unowned: nothing here keeps either address alive, which is why the
+	 * answer is not a licence to recycle them. */
+	return bpipe_draw_cs_copy_ticket(ring, sbox, dbox, sbo, dbo, NULL);
 }
 
  static int bpipe_draw_cs_test_gtt_copy(struct loonggpu_ring *ring)
@@ -747,7 +893,7 @@ job_free:
 		goto src_bo_free;
 	}
 
-	 /* clear bo */
+	/* source carries a counter pattern, destination starts clear */
 	for (i = 0; i < size / sizeof(*src_cpu_ptr); i++)
 		src_cpu_ptr[i] = (i + 1);
 
@@ -806,7 +952,7 @@ job_free:
 	dc->bpipe_tex.baseaddr = src_gpu_addr;
 
 	memset(&ib, 0, sizeof(ib));
-	r = loonggpu_ib_get(adev, NULL, sizeof(*dc) + 256, &ib);
+	r = loonggpu_ib_get_for_test(adev, sizeof(*dc) + 256, &ib);
 	if (r) {
 		DRM_ERROR("%s : loonggpu_ib_get error\r\n", __FUNCTION__);
 		goto dst_bo_free;
@@ -892,7 +1038,7 @@ src_bo_free:
 		goto src_bo_free;
 	}
 
-	 /* clear bo */
+	/* source carries a counter pattern, destination starts clear */
 	for (i = 0; i < size / sizeof(*src_cpu_ptr); i++)
 		src_cpu_ptr[i] = (i + 1);
 
@@ -949,7 +1095,7 @@ src_bo_free:
 	dc->bpipe_tex.baseaddr = src_va;
 
 	memset(&ib, 0, sizeof(ib));
-	r = loonggpu_ib_get(adev, NULL, sizeof(*dc) + 256, &ib);
+	r = loonggpu_ib_get_for_test(adev, sizeof(*dc) + 256, &ib);
 	if (r) {
 		DRM_ERROR("%s : loonggpu_ib_get error\r\n", __FUNCTION__);
 		goto dst_bo_free;
@@ -1048,7 +1194,7 @@ src_bo_free:
 	dc->bpipe_buf.base = dst_gpu_addr;
 
 	memset(&ib, 0, sizeof(ib));
-	r = loonggpu_ib_get(adev, NULL, sizeof(*dc) + 256, &ib);
+	r = loonggpu_ib_get_for_test(adev, sizeof(*dc) + 256, &ib);
 	if (r) {
 		DRM_ERROR("%s : loonggpu_ib_get error\r\n", __FUNCTION__);
 		goto dst_bo_free;
@@ -1089,11 +1235,11 @@ dst_bo_free:
 }
 
 /**
- * bpipe_ring_test_bpipe - test bpipe on the BPIPE engine
+ * bpipe_ring_test_bpipe - exercise the BPIPE engine
  *
  * @ring: loonggpu_ring structure holding ring information
  *
- * Test a simple bpipe in the BPIPE ring  .
+ * Runs a solid fill, a GTT copy and a VRAM copy through the drawcall path.
  * Returns 0 on success, error on failure.
  */
 static int bpipe_ring_test_bpipe(struct loonggpu_ring *ring, long timeout)
@@ -1178,20 +1324,15 @@ static int bpipe_cp_bpipe_resume(struct loonggpu_device *adev)
 	struct loonggpu_ring *ring;
 	int r = 0;
 
-        bpipe_cb_wptr_offset = LOONGGPU_LG2XX_BPIPE_CB_WPTR_OFFSET;
-        bpipe_cb_rptr_offset = LOONGGPU_LG2XX_BPIPE_CB_RPTR_OFFSET;
+	bpipe_cb_wptr_offset = LOONGGPU_LG2XX_BPIPE_CB_WPTR_OFFSET;
+	bpipe_cb_rptr_offset = LOONGGPU_LG2XX_BPIPE_CB_RPTR_OFFSET;
 
-	/* Set ring buffer size */
 	ring = &adev->bpipe.ring;
 
-	/* clear the ring */
+	/* Clear the ring and reset both pointers before re-arming the engine. */
 	loonggpu_ring_clear_ring(ring);
-
-	/* Initialize the ring buffer's read and write pointers */
 	ring->wptr = 0;
 	WREG32(bpipe_cb_wptr_offset, lower_32_bits(ring->wptr));
-
-	/* set the RPTR */
 	WREG32(bpipe_cb_rptr_offset, 0);
 
 	mdelay(1);
@@ -1199,9 +1340,9 @@ static int bpipe_cp_bpipe_resume(struct loonggpu_device *adev)
 	loonggpu_cmd_exec(adev, LG2XX_ICMD32i(LG2XX_ICMD32_MOP_BPIPE,
 			LG2XX_ICMD32_SOP_BPIPE_BBQ, 0),
 			lower_32_bits(ring->gpu_addr), upper_32_bits(ring->gpu_addr));
-        loonggpu_cmd_exec(adev, LG2XX_ICMD32i(LG2XX_ICMD32_MOP_BPIPE,
-			LG2XX_ICMD32_SOP_BPIPE_BQSZ, 0), 
-                        ring->ring_size / 4, 0);
+	loonggpu_cmd_exec(adev, LG2XX_ICMD32i(LG2XX_ICMD32_MOP_BPIPE,
+			LG2XX_ICMD32_SOP_BPIPE_BQSZ, 0),
+			ring->ring_size / 4, 0);
 
 	ring->ready = true;
 
@@ -1321,7 +1462,7 @@ static int bpipe_eop_irq(struct loonggpu_device *adev,
 
 	switch (me_id) {
 	case 0:
-		loonggpu_fence_process(&adev->bpipe.ring);
+		loonggpu_fence_irq(&adev->bpipe.ring);
 		break;
 	default:
 		DRM_ERROR("loonggpu bpipe number fail 0x%x",me_id);

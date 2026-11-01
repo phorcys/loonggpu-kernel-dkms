@@ -27,20 +27,10 @@ static u32 loonggpu_get_clk(struct loonggpu_device *adev)
 
 static void loonggpu_vga_set_state(struct loonggpu_device *adev, bool state)
 {
-	return;
-/* TODO: In this function we should be enable\disable GPU&DC */
-/*	u32 conf_reg;
-	u32 i;
-
-	for (i = 0; i < adev->mode_info.num_crtc; i++) {
-		conf_reg = dc_readl(adev, CURRENT_REG(dc_reg_data[DI_REG_INCREASE], dc_reg_data[DI_CRTC_CFG_REG], i));
-		if (state)
-			conf_reg |= CRTC_CFG_ENABLE;
-		else
-			conf_reg &= ~CRTC_CFG_ENABLE;
-		dc_writel(adev, CURRENT_REG(dc_reg_data[DI_REG_INCREASE], dc_reg_data[DI_CRTC_CFG_REG], i), conf_reg);
-	}
-*/
+	/*
+	 * TODO: enable or disable the GPU and DC blocks from here.  The display
+	 * driver owns CRTC_CFG_ENABLE, so the sequence belongs with it.
+	 */
 }
 
 static bool loonggpu_read_bios_from_rom(struct loonggpu_device *adev,
@@ -92,17 +82,18 @@ static int loonggpu_gpu_pci_config_reset(struct loonggpu_device *adev)
 
 static int loonggpu_reset(struct loonggpu_device *adev)
 {
-	int r;
+	u64 result;
+
 	if (adev->family_type == CHIP_LG200) {
-		loonggpu_cmd_exec(adev, LG2XX_ICMD32(LG2XX_ICMD32_MOP_GPIPE, LG2XX_ICMD32_SOP_GPIPE_RESET), 0, 0);
+		result = loonggpu_cmd_exec(adev,
+			LG2XX_ICMD32(LG2XX_ICMD32_MOP_GPIPE,
+				       LG2XX_ICMD32_SOP_GPIPE_RESET),
+			0, 0);
+		return result == ~0ULL ? -ETIMEDOUT : 0;
 	}
 
-	/*XXX Set pcie config regs not Need*/
+	/* No PCI config register needs rewriting on this family. */
 	return 0;
-
-	r = loonggpu_gpu_pci_config_reset(adev);
-
-	return r;
 }
 
 static bool loonggpu_need_full_reset(struct loonggpu_device *adev)
@@ -112,7 +103,7 @@ static bool loonggpu_need_full_reset(struct loonggpu_device *adev)
 	case CHIP_LG200:
 	case CHIP_LG210:
 	default:
-		/* change this when we support soft reset */
+		/* Soft reset is not supported, so every reset is a full one. */
 		return true;
 	}
 }
