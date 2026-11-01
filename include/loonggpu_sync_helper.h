@@ -10,12 +10,17 @@ static bool loonggpu_sync_test_fence(struct loonggpu_device *adev,
 {
         void *fence_owner = loonggpu_sync_get_owner(f);
 
+        /* Internal access gates are mandatory, including explicit-sync and
+         * same-owner jobs. An error result is not a migration dependency. */
+        if (loonggpu_is_access_fence(f))
+                return true;
+
         /* Always sync to moves, no matter what */
         if (fence_owner == LOONGGPU_FENCE_OWNER_UNDEFINED)
                 return true;
 
-        /* We only want to trigger KCD eviction fences on
-         * evict or move jobs. Skip KCD fences otherwise.
+        /* Only evict and move jobs want to trigger KCD eviction
+         * fences; KCD fences are skipped otherwise.
          */
         if (fence_owner == LOONGGPU_FENCE_OWNER_KCD &&
             owner != LOONGGPU_FENCE_OWNER_UNDEFINED)
@@ -96,8 +101,14 @@ static inline int lg_loonggpu_sync_resv(struct loonggpu_device *adev,
         for (i = 0; i < flist->shared_count; ++i) {
                 f = rcu_dereference_protected(flist->shared[i],
                                               lg_dma_resv_held(resv));
-                /* We only want to trigger KCD eviction fences on
-                 * evict or move jobs. Skip KCD fences otherwise.
+                if (loonggpu_is_access_fence(f)) {
+                        r = loonggpu_sync_fence(adev, sync, f, false);
+                        if (r)
+                                break;
+                        continue;
+                }
+                /* Only evict and move jobs want to trigger KCD
+                 * eviction fences; KCD fences are skipped otherwise.
                  */
                 fence_owner = loonggpu_sync_get_owner(f);
                 if (fence_owner == LOONGGPU_FENCE_OWNER_KCD &&

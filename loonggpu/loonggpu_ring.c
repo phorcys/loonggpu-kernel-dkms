@@ -1,6 +1,8 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/limits.h>
 #include <linux/debugfs.h>
+#include <linux/sched.h>
 #include "loonggpu.h"
 #include "loonggpu_drm.h"
 #include "loonggpu_scheduler_helper.h"
@@ -23,29 +25,335 @@ static int loonggpu_debugfs_ring_init(struct loonggpu_device *adev,
 static void loonggpu_debugfs_ring_fini(struct loonggpu_ring *ring);
 
 /**
- * loonggpu_ring_alloc - allocate space on the ring buffer
+ * loonggpu_ring_is_registered - is this engine part of this device?
  *
- * @adev: loonggpu_device pointer
+ * @ring: ring to test
+ *
+ * Ring structs live inside struct loonggpu_device and are zeroed memory until
+ * the owning IP block calls loonggpu_ring_init(), which is what links the ring
+ * into adev->rings[].  The function table is published by the IP block itself,
+ * so a non-NULL funcs is not evidence either.  Taking the address of
+ * adev->bpipe.ring therefore proves nothing: LG200 has no DPIPE/EPIPE block and
+ * LG100 has no BPIPE block at all, so the queue mapper may hand out a ring that
+ * was never registered and loonggpu_cs_ib_fill() would dereference a NULL
+ * ring->funcs.
+ *
+ * Registration does not change for the life of the device.  Readiness does, and
+ * is a separate question - see loonggpu_ring_check_submit().
+ */
+bool loonggpu_ring_is_registered(const struct loonggpu_ring *ring)
+{
+	if (!ring || !ring->adev || !ring->funcs ||
+	    ring->idx >= LOONGGPU_MAX_RINGS)
+		return false;
+
+	return ring->adev->rings[ring->idx] == ring;
+}
+
+/**
+ * loonggpu_ring_check_submit - may a *new* submission use this engine now?
+ *
+ * Existence is not admission.  WAIT_CS and FENCE_STATUS still have to resolve
+ * fences published before a ring stopped accepting work, so the queue mapper
+ * answers only "does this engine exist" and this function answers "may new work
+ * go here", from the submission path.
+ *
+ * Returns 0 when the ring can take new work, -ENODEV when the engine does not
+ * exist on this device, and -EAGAIN when it exists but is reloading or parked
+ * for recovery - a retryable answer, deliberately distinct from -ENODEV.
+ */
+int loonggpu_ring_check_submit(struct loonggpu_ring *ring)
+{
+	if (!loonggpu_ring_is_registered(ring))
+		return -ENODEV;
+
+	if (!READ_ONCE(ring->ready) || READ_ONCE(ring->scheduler_stopped))
+		return -EAGAIN;
+
+	return 0;
+}
+
+int loonggpu_ring_direct_enter(struct loonggpu_ring *ring)
+{
+	int r = 0;
+
+	lockdep_assert_held(&ring->adev->lock_reset);
+	mutex_lock(&ring->emit_lock);
+	/* Parking a scheduler prevents new writers, but does not stop old DMA.
+	 * Neither force-completing result fences nor a reset ACK proves that
+	 * retained access bundles are safe to overwrite. */
+	if (ring->direct_owner ||
+	    (!ring->scheduler_frozen && !ring->direct_scheduler_parked) ||
+	    loonggpu_fence_count_emitted(ring) ||
+	    loonggpu_job_resources_pending(ring))
+		r = -EBUSY;
+	else
+		WRITE_ONCE(ring->direct_owner, current);
+	mutex_unlock(&ring->emit_lock);
+	return r;
+}
+
+void loonggpu_ring_direct_exit(struct loonggpu_ring *ring)
+{
+	lockdep_assert_held(&ring->adev->lock_reset);
+	mutex_lock(&ring->emit_lock);
+	if (!WARN_ON_ONCE(ring->direct_owner != current))
+		WRITE_ONCE(ring->direct_owner, NULL);
+	mutex_unlock(&ring->emit_lock);
+}
+
+int loonggpu_ring_test_begin(struct loonggpu_ring *ring)
+{
+	struct loonggpu_device *adev;
+	int r;
+
+	if (!ring || !ring->ready)
+		return -ENODEV;
+	adev = ring->adev;
+	/* The recovery coordinator can lend its lease to nested controls. */
+	if (READ_ONCE(ring->direct_owner) == current)
+		return 0;
+	if (!mutex_trylock(&adev->lock_reset))
+		return -EBUSY;
+	if (ring->scheduler_frozen || ring->scheduler_stopped ||
+	    adev->in_gpu_reset || !lg_ring_sched_thread_avai(ring)) {
+		r = -EBUSY;
+		goto unlock;
+	}
+	/* Drain run_job before changing emission ownership. Do not hold the
+	 * emit mutex or admission write lock while stopping its worker. */
+	lg_ring_sched_thread_park(ring);
+	ring->direct_scheduler_parked = true;
+	r = loonggpu_ring_direct_enter(ring);
+	if (!r)
+		return 1; /* This invocation owns park + lock_reset. */
+	ring->direct_scheduler_parked = false;
+	lg_ring_sched_thread_unpark(ring);
+unlock:
+	mutex_unlock(&adev->lock_reset);
+	return r;
+}
+
+void loonggpu_ring_test_end(struct loonggpu_ring *ring, int lease)
+{
+	if (!lease)
+		return;
+	loonggpu_ring_direct_exit(ring);
+	ring->direct_scheduler_parked = false;
+	lg_ring_sched_thread_unpark(ring);
+	mutex_unlock(&ring->adev->lock_reset);
+}
+
+int loonggpu_ring_test_ring(struct loonggpu_ring *ring)
+{
+	int lease, r;
+
+	if (!ring || !ring->funcs || !ring->funcs->test_ring)
+		return -EOPNOTSUPP;
+	lease = loonggpu_ring_test_begin(ring);
+	if (lease < 0)
+		return lease;
+	r = ring->funcs->test_ring(ring);
+	loonggpu_ring_test_end(ring, lease);
+	return r;
+}
+
+static int loonggpu_ring_run_ib_test(struct loonggpu_ring *ring, long timeout,
+				   int (*test)(struct loonggpu_ring *, long))
+{
+	int lease, r;
+
+	if (!ring || !ring->funcs || !test)
+		return -EOPNOTSUPP;
+	lease = loonggpu_ring_test_begin(ring);
+	if (lease < 0)
+		return lease;
+	r = test(ring, timeout);
+	loonggpu_ring_test_end(ring, lease);
+	return r;
+}
+
+int loonggpu_ring_test_ib(struct loonggpu_ring *ring, long timeout)
+{
+	return loonggpu_ring_run_ib_test(ring, timeout,
+					 ring && ring->funcs ? ring->funcs->test_ib : NULL);
+}
+
+int loonggpu_ring_test_xdma(struct loonggpu_ring *ring, long timeout)
+{
+	return loonggpu_ring_run_ib_test(ring, timeout,
+					 ring && ring->funcs ? ring->funcs->test_xdma : NULL);
+}
+
+int loonggpu_ring_test_bpipe(struct loonggpu_ring *ring, long timeout)
+{
+	return loonggpu_ring_run_ib_test(ring, timeout,
+					 ring && ring->funcs ? ring->funcs->test_bpipe : NULL);
+}
+
+int loonggpu_ring_test_cs(struct loonggpu_ring *ring, long timeout)
+{
+	return loonggpu_ring_run_ib_test(ring, timeout,
+					 ring && ring->funcs ? ring->funcs->test_cs : NULL);
+}
+
+int loonggpu_ring_test_tl_ib(struct loonggpu_ring *ring, long timeout)
+{
+	return loonggpu_ring_run_ib_test(ring, timeout,
+					 ring && ring->funcs ? ring->funcs->test_tl_ib : NULL);
+}
+
+struct dma_fence *loonggpu_ring_credit_fence(struct loonggpu_ring *ring)
+{
+	struct dma_fence *fence = NULL;
+	u32 seq;
+
+	/* prepare_job may return this dependency without dequeuing/failing the
+	 * job. run_job errors are terminal on drm_sched, not a retry protocol. */
+	mutex_lock(&ring->emit_lock);
+	if (loonggpu_fence_count_emitted(ring) >= ring->submission_limit) {
+		seq = (u32)atomic_read(&ring->fence_drv.last_seq) + 1;
+		rcu_read_lock();
+		fence = dma_fence_get_rcu_safe(&ring->fence_drv.fences[
+			seq & ring->fence_drv.num_fences_mask]);
+		rcu_read_unlock();
+	}
+	mutex_unlock(&ring->emit_lock);
+	return fence;
+}
+
+/**
+ * loonggpu_ring_publish_owner - record who owns the current frame
+ *
+ * @ring: ring
+ * @task: the task that just took the frame (alive by construction)
+ *
+ * The diagnostic must not read a task_struct whose lifetime it does not hold,
+ * so the identity is copied here and read back with a sequence guard.
+ */
+void loonggpu_ring_publish_owner(struct loonggpu_ring *ring,
+				 struct task_struct *task)
+{
+	struct loonggpu_ring_owner snapshot = { .valid = task != NULL };
+
+	if (!ring || !task)
+		return;
+
+	snapshot.pid = task->pid;
+	get_task_comm(snapshot.comm, task);
+
+	WRITE_ONCE(ring->frame_owner_seq, ring->frame_owner_seq + 1);
+	ring->frame_owner_snapshot = snapshot;
+	WRITE_ONCE(ring->frame_owner_seq, ring->frame_owner_seq + 1);
+}
+
+/**
+ * loonggpu_ring_owner_snapshot - copy the published owner identity
+ *
+ * @ring: ring
+ * @out: destination
+ *
+ * Returns false when no owner was ever published.  A reader that races an update
+ * retries; the publisher only runs while it owns the ring, so this terminates.
+ */
+bool loonggpu_ring_owner_snapshot(struct loonggpu_ring *ring,
+				  struct loonggpu_ring_owner *out)
+{
+	unsigned int attempt, seq;
+
+	if (!ring || !out)
+		return false;
+
+	for (attempt = 0; attempt < 4; attempt++) {
+		seq = READ_ONCE(ring->frame_owner_seq);
+		if (seq & 1)
+			continue;
+		*out = ring->frame_owner_snapshot;
+		if (seq == READ_ONCE(ring->frame_owner_seq))
+			return out->valid;
+	}
+
+	/* An owner that never stops changing is still worth reporting, but say so
+	 * rather than pretending the copy is consistent. */
+	out->valid = false;
+	snprintf(out->comm, sizeof(out->comm), "(changing)");
+	out->pid = 0;
+	return false;
+}
+
+/**
+ * loonggpu_ring_alloc - stage space for one frame in the ring buffer
+ *
  * @ring: loonggpu_ring structure holding ring information
  * @ndw: number of dwords to allocate in the ring buffer
+ * @owner: which kind of caller is taking the frame
  *
- * Allocate @ndw dwords in the ring buffer (all asics).
+ * Allocate @ndw dwords of the ring budget to the caller.  The dwords are staged
+ * and only become visible to the GPU when loonggpu_ring_commit() publishes the
+ * complete frame.
  * Returns 0 on success, error on failure.
  */
-int loonggpu_ring_alloc(struct loonggpu_ring *ring, unsigned ndw)
+int loonggpu_ring_alloc(struct loonggpu_ring *ring, unsigned ndw,
+			enum loonggpu_emit_owner owner)
 {
+	unsigned in_flight;
+
+	/* Report a recursive begin rather than deadlocking on this task's frame. */
+	if (READ_ONCE(ring->frame_owner) == current)
+		return -EDEADLK;
+	mutex_lock(&ring->emit_lock);
+	if ((owner == LOONGGPU_EMIT_DIRECT && ring->direct_owner != current) ||
+	    (owner == LOONGGPU_EMIT_SCHEDULER && ring->direct_owner) ||
+	    (owner != LOONGGPU_EMIT_DIRECT && owner != LOONGGPU_EMIT_SCHEDULER)) {
+		mutex_unlock(&ring->emit_lock);
+		return -EBUSY;
+	}
+	if (WARN_ON_ONCE(!ring->frame_dw)) {
+		mutex_unlock(&ring->emit_lock);
+		return -ENOMEM;
+	}
+	if (WARN_ON_ONCE(ring->pending_seq_valid)) {
+		mutex_unlock(&ring->emit_lock);
+		return -EBUSY;
+	}
+	/* GFX rptr is a lazy writeback, so it cannot prove byte-level free
+	 * space. Every writer consumes the same bounded scheduler credit. */
+	in_flight = loonggpu_fence_count_emitted(ring);
+	/* A sequence that appears to run backwards means reset/fence state is
+	 * not a valid capacity observation. Fail closed until recovery rebuilds it. */
+	if ((s32)(READ_ONCE(ring->fence_drv.sync_seq) -
+		  (u32)atomic_read(&ring->fence_drv.last_seq)) < 0) {
+		mutex_unlock(&ring->emit_lock);
+		return -EIO;
+	}
+	if (in_flight >= ring->submission_limit) {
+		mutex_unlock(&ring->emit_lock);
+		return -EBUSY;
+	}
 	/* Align requested size with padding so unlock_commit can
 	 * pad safely */
+	if (ndw > UINT_MAX - ring->funcs->align_mask) {
+		mutex_unlock(&ring->emit_lock);
+		return -EOVERFLOW;
+	}
 	ndw = (ndw + ring->funcs->align_mask) & ~ring->funcs->align_mask;
 
-	/* Make sure we aren't trying to allocate more space
-	 * than the maximum for one submission
-	 */
-	if (WARN_ON_ONCE(ndw > ring->max_dw))
+	/* Reject an allocation larger than the maximum for one submission. */
+	if (WARN_ON_ONCE(ndw > ring->max_dw)) {
+		mutex_unlock(&ring->emit_lock);
 		return -ENOMEM;
+	}
 
 	ring->count_dw = ndw;
+	ring->overflow_dw = 0;
+	ring->frame_used = 0;
 	ring->wptr_old = ring->wptr;
+	ring->ctx_old = ring->current_ctx;
+	WRITE_ONCE(ring->frame_owner, current);
+	/* Copy the identity while the owner is provably alive - it is the task
+	 * running this alloc - so the watchdog never has to follow a pointer
+	 * that commit or undo may never get to clear. */
+	loonggpu_ring_publish_owner(ring, current);
 
 	if (ring->funcs->begin_use)
 		ring->funcs->begin_use(ring);
@@ -62,7 +370,7 @@ int loonggpu_ring_alloc(struct loonggpu_ring *ring, unsigned ndw)
  */
 void loonggpu_ring_insert_nop(struct loonggpu_ring *ring, uint32_t count)
 {
-	int i;
+	u32 i;
 
 	for (i = 0; i < count; i++)
 		loonggpu_ring_write(ring, ring->funcs->nop);
@@ -82,32 +390,88 @@ void loonggpu_ring_generic_pad_ib(struct loonggpu_ring *ring, struct loonggpu_ib
 }
 
 /**
- * loonggpu_ring_commit - tell the GPU to execute the new
- * commands on the ring buffer
+ * loonggpu_ring_commit - tell the GPU to execute the new commands on the ring
  *
- * @adev: loonggpu_device pointer
  * @ring: loonggpu_ring structure holding ring information
  *
- * Update the wptr (write pointer) to tell the GPU to
- * execute new commands on the ring buffer (all asics).
+ * Returns 0 only after publishing a complete frame; an overflow cancels its
+ * unexposed fence and returns -ENOSPC to the submitting job.
  */
-void loonggpu_ring_commit(struct loonggpu_ring *ring)
+int loonggpu_ring_commit(struct loonggpu_ring *ring)
 {
-	uint32_t count;
+	uint32_t count, i;
+	bool arm_watch = ring->pending_seq_valid;
 
-	/* We pad to match fetch size */
+	if (WARN_ON_ONCE(READ_ONCE(ring->frame_owner) != current))
+		return -EPERM;
+
+	/*
+	 * A frame that over-ran its budget is not published.  Every dword past
+	 * the budget was dropped by loonggpu_ring_write(), so what is in the
+	 * ring now is a truncated command stream; advancing wptr would hand the
+	 * GPU a packet with missing operands and advance into space nobody
+	 * reserved.  Roll back exactly like loonggpu_ring_undo() does, cancel
+	 * the unpublished fence, and return an immediate error.
+	 */
+	if (unlikely(ring->overflow_dw))
+		goto overflow;
+
+	/* Pad to match the fetch size.  The padding itself consumes the same
+	 * reservation and must be part of the final capacity check. */
 	count = ring->funcs->align_mask + 1 -
 		(ring->wptr & ring->funcs->align_mask);
 	count %= ring->funcs->align_mask + 1;
 	ring->funcs->insert_nop(ring, count);
+	if (unlikely(ring->overflow_dw))
+		goto overflow;
+	if (WARN_ON_ONCE(ring->frame_used > ring->frame_capacity ||
+	    ((ring->wptr - ring->wptr_old) & ring->ptr_mask) !=
+		   ring->frame_used))
+		goto overflow;
 
+	/* All emitters and padding succeeded.  Make this sequence observable
+	 * before the GPU sees the new wptr, never on a canceled frame.  The
+	 * device-visible ring is untouched until this copy of a complete frame. */
+	for (i = 0; i < ring->frame_used; ++i)
+		ring->ring[(ring->wptr_old + i) & ring->buf_mask] = ring->frame_dw[i];
+	loonggpu_fence_publish_pending(ring);
 	mb();
 	loonggpu_ring_set_wptr(ring);
+	ring->frame_used = 0;
+	/* Arm while emit_lock still serializes publication against a worker
+	 * deciding that the ring is idle.  A continuous stream does not push
+	 * the deadline back: only the inactive -> active edge arms the watch. */
+	if (ring->ready && arm_watch && !ring->stuck_watch_active) {
+		ring->stuck_watch_active = true;
+		ring->stuck_watch_wb = le32_to_cpu(ring->adev->wb.wb[ring->fence_offs]);
+		mod_delayed_work(system_wq, &ring->stuck_watch,
+				 msecs_to_jiffies(1000));
+	}
 
 	if (ring->funcs->end_use)
 		ring->funcs->end_use(ring);
 
 	loonggpu_ring_lru_touch(ring->adev, ring);
+	WRITE_ONCE(ring->frame_owner, NULL);
+	mutex_unlock(&ring->emit_lock);
+	return 0;
+
+overflow:
+	if (!ring->overflow_dw)
+		ring->overflow_dw = 1; /* invariant failure, not safe to publish */
+	DRM_ERROR("loonggpu: ring %s: frame over-ran its budget by %u dwords (%u frames refused so far); not publishing it\n",
+		  ring->name, ring->overflow_dw, ring->overflow_frames + 1);
+	ring->overflow_frames++;
+	ring->overflow_dw = 0;
+	ring->wptr = ring->wptr_old;
+	ring->frame_used = 0;
+	ring->current_ctx = ring->ctx_old;
+	loonggpu_fence_cancel_pending(ring);
+	if (ring->funcs->end_use)
+		ring->funcs->end_use(ring);
+	WRITE_ONCE(ring->frame_owner, NULL);
+	mutex_unlock(&ring->emit_lock);
+	return -ENOSPC;
 }
 
 /**
@@ -119,10 +483,17 @@ void loonggpu_ring_commit(struct loonggpu_ring *ring)
  */
 void loonggpu_ring_undo(struct loonggpu_ring *ring)
 {
+	if (WARN_ON_ONCE(READ_ONCE(ring->frame_owner) != current))
+		return;
 	ring->wptr = ring->wptr_old;
+	ring->frame_used = 0;
+	ring->current_ctx = ring->ctx_old;
+	loonggpu_fence_cancel_pending(ring);
 
 	if (ring->funcs->end_use)
 		ring->funcs->end_use(ring);
+	WRITE_ONCE(ring->frame_owner, NULL);
+	mutex_unlock(&ring->emit_lock);
 }
 
 /**
@@ -204,8 +575,9 @@ out_unlock:
  *
  * @adev: loonggpu_device pointer
  * @ring: loonggpu_ring structure holding ring information
- * @max_ndw: maximum number of dw for ring alloc
- * @nop: nop packet for this ring
+ * @max_dw: maximum number of dw for ring alloc
+ * @irq_src: interrupt source of this ring
+ * @irq_type: interrupt type of this ring
  *
  * Initialize the driver information for the selected ring (all asics).
  * Returns 0 on success, error on failure.
@@ -222,6 +594,10 @@ int loonggpu_ring_init(struct loonggpu_device *adev, struct loonggpu_ring *ring,
 			return -EINVAL;
 
 		ring->adev = adev;
+		mutex_init(&ring->emit_lock);
+		spin_lock_init(&ring->access_lock);
+		INIT_LIST_HEAD(&ring->access_resources);
+		spin_lock_init(&ring->submit_log_lock);
 		ring->idx = adev->num_rings++;
 		adev->rings[ring->idx] = ring;
 		r = loonggpu_fence_driver_init_ring(ring, sched_hw_submission);
@@ -256,6 +632,17 @@ int loonggpu_ring_init(struct loonggpu_device *adev, struct loonggpu_ring *ring,
 	ring->cond_exe_cpu_addr = &adev->wb.wb[ring->cond_exe_offs];
 	/* always set cond_exec_polling to CONTINUE */
 	*ring->cond_exe_cpu_addr = 1;
+	if (sched_hw_submission <= 0 || !max_dw ||
+	    max_dw > UINT_MAX / 4 / sched_hw_submission)
+		return -EINVAL;
+	if (ring->frame_capacity < max_dw) {
+		u32 *new_frame = kcalloc(max_dw, sizeof(*new_frame), GFP_KERNEL);
+		if (!new_frame)
+			return -ENOMEM;
+		kfree(ring->frame_dw);
+		ring->frame_dw = new_frame;
+		ring->frame_capacity = max_dw;
+	}
 
 	r = loonggpu_fence_driver_start_ring(ring, irq_src, irq_type);
 	if (r) {
@@ -283,8 +670,13 @@ int loonggpu_ring_init(struct loonggpu_device *adev, struct loonggpu_ring *ring,
 	}
 
 	ring->max_dw = max_dw;
+	ring->submission_limit = sched_hw_submission;
 	ring->priority = DRM_SCHED_PRIORITY_NORMAL;
 	mutex_init(&ring->priority_mutex);
+	INIT_DELAYED_WORK(&ring->stuck_watch, loonggpu_ring_stuck_watch);
+	ring->stuck_watch_active = false;
+	ring->stuck_watch_wb = 0;
+	atomic_long_set(&ring->stuck_dump_last, 0);
 	INIT_LIST_HEAD(&ring->lru_list);
 	loonggpu_ring_lru_touch(adev, ring);
 
@@ -301,7 +693,6 @@ int loonggpu_ring_init(struct loonggpu_device *adev, struct loonggpu_ring *ring,
 /**
  * loonggpu_ring_fini - tear down the driver ring struct.
  *
- * @adev: loonggpu_device pointer
  * @ring: loonggpu_ring structure holding ring information
  *
  * Tear down the driver information for the selected ring (all asics).
@@ -309,6 +700,12 @@ int loonggpu_ring_init(struct loonggpu_device *adev, struct loonggpu_ring *ring,
 void loonggpu_ring_fini(struct loonggpu_ring *ring)
 {
 	ring->ready = false;
+	ring->scheduler_stopped = false;
+
+	cancel_delayed_work_sync(&ring->stuck_watch);
+	kfree(ring->frame_dw);
+	ring->frame_dw = NULL;
+	ring->frame_capacity = 0;
 
 	/* Not to finish a ring which is not initialized */
 	if (!(ring->adev) || !(ring->adev->rings[ring->idx]))
@@ -387,7 +784,7 @@ int loonggpu_ring_lru_get(struct loonggpu_device *adev, int type,
 		if (!*ring) {
 			*ring = entry;
 
-			/* We are done for ring LRU */
+			/* the first match is the least recently used one */
 			if (!lru_pipe_order)
 				break;
 		}
@@ -397,7 +794,7 @@ int loonggpu_ring_lru_get(struct loonggpu_device *adev, int type,
 			loonggpu_ring_lru_touch_locked(adev, entry);
 	}
 
-	/* Move the ring we found to the end of the list */
+	/* Move the ring found above to the end of the list */
 	if (*ring)
 		loonggpu_ring_lru_touch_locked(adev, *ring);
 
@@ -429,7 +826,7 @@ void loonggpu_ring_lru_touch(struct loonggpu_device *adev, struct loonggpu_ring 
 /**
  * loonggpu_ring_emit_reg_write_reg_wait_helper - ring helper
  *
- * @adev: loonggpu_device pointer
+ * @ring: loonggpu_ring structure holding ring information
  * @reg0: register to write
  * @reg1: register to wait on
  * @ref: reference value to write/wait on

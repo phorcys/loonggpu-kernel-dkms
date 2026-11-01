@@ -21,6 +21,7 @@ void loonggpu_sync_create(struct loonggpu_sync *sync)
 {
 	hash_init(sync->fences);
 	sync->last_vm_update = NULL;
+	sync->error = 0;
 }
 
 /**
@@ -35,6 +36,9 @@ bool loonggpu_sync_same_dev(struct loonggpu_device *adev,
 				 struct dma_fence *f)
 {
 	struct drm_sched_fence *s_fence = to_drm_sched_fence(f);
+
+	if (loonggpu_is_access_fence(f))
+		return loonggpu_access_fence_same_dev(f, adev);
 
 	if (s_fence) {
 		struct loonggpu_ring *ring;
@@ -60,6 +64,8 @@ void *loonggpu_sync_get_owner(struct dma_fence *f)
 
 	if (!f)
 		return LOONGGPU_FENCE_OWNER_UNDEFINED;
+	if (loonggpu_is_access_fence(f))
+		return loonggpu_access_fence_owner(f);
 
 	s_fence = to_drm_sched_fence(f);
 	if (s_fence)
@@ -83,7 +89,15 @@ void *loonggpu_sync_get_owner(struct dma_fence *f)
 static void loonggpu_sync_keep_later(struct dma_fence **keep,
 				   struct dma_fence *fence)
 {
-	if (*keep && dma_fence_is_later(*keep, fence))
+	/*
+	 * dma_fence_is_later() is only defined within one timeline: two fences
+	 * from different contexts cannot be ordered, and comparing them raises
+	 * a WARN in dma_fence_is_later().  This field is a hint - "the most
+	 * recent VM page-table update this submission waits on" - so when the
+	 * contexts differ there is no ordering to preserve: keep the new fence.
+	 */
+	if (*keep && (*keep)->context == fence->context &&
+	    dma_fence_is_later(*keep, fence))
 		return;
 
 	dma_fence_put(*keep);
@@ -131,6 +145,12 @@ int loonggpu_sync_fence(struct loonggpu_device *adev, struct loonggpu_sync *sync
 
 	if (!f)
 		return 0;
+	/* A failed PT/explicit dependency is not a successful completed prefix. */
+	if (dma_fence_get_status(f) < 0) {
+		if (!sync->error)
+			sync->error = dma_fence_get_status(f);
+		return sync->error;
+	}
 	if (loonggpu_sync_same_dev(adev, f) &&
 	    loonggpu_sync_get_owner(f) == LOONGGPU_FENCE_OWNER_VM)
 		loonggpu_sync_keep_later(&sync->last_vm_update, f);
@@ -147,6 +167,41 @@ int loonggpu_sync_fence(struct loonggpu_device *adev, struct loonggpu_sync *sync
 	hash_add(sync->fences, &e->node, f->context);
 	e->fence = dma_fence_get(f);
 	return 0;
+}
+
+/**
+ * loonggpu_sync_count_owners - count a sync object's fences by owner kind
+ *
+ * @sync: sync object to inspect
+ * @total: number of fences it waits on
+ * @client: fences owned by neither the VM nor KCD, i.e. client submissions
+ * @vm: fences owned by LOONGGPU_FENCE_OWNER_VM (page-table updates)
+ *
+ * A PTE *clear* job has to
+ * wait for every client submission that may still reference the VA it clears.
+ * That ordering is supposed to arrive through the VM root PD BO reservation
+ * (the CS path installs its fence on every validated BO, the PD BO included)
+ * and this reports whether the fences were actually collected.
+ */
+void loonggpu_sync_count_owners(struct loonggpu_sync *sync, unsigned *total,
+				unsigned *client, unsigned *vm)
+{
+	struct loonggpu_sync_entry *e;
+	unsigned long i;
+
+	*total = 0;
+	*client = 0;
+	*vm = 0;
+	hash_for_each(sync->fences, i, e, node) {
+		void *owner = loonggpu_sync_get_owner(e->fence);
+
+		++(*total);
+		if (owner == LOONGGPU_FENCE_OWNER_VM)
+			++(*vm);
+		else if (owner != LOONGGPU_FENCE_OWNER_UNDEFINED &&
+			 owner != LOONGGPU_FENCE_OWNER_KCD)
+			++(*client);
+	}
 }
 
 /**
@@ -191,6 +246,8 @@ struct dma_fence *loonggpu_sync_peek_fence(struct loonggpu_sync *sync,
 		struct drm_sched_fence *s_fence = to_drm_sched_fence(f);
 
 		if (dma_fence_is_signaled(f)) {
+			if (dma_fence_get_status(f) < 0 && !sync->error)
+				sync->error = dma_fence_get_status(f);
 			hash_del(&e->node);
 			dma_fence_put(f);
 			kmem_cache_free(loonggpu_sync_slab, e);
@@ -239,6 +296,8 @@ struct dma_fence *loonggpu_sync_get_fence(struct loonggpu_sync *sync, bool *expl
 
 		if (!dma_fence_is_signaled(f))
 			return f;
+		if (dma_fence_get_status(f) < 0 && !sync->error)
+			sync->error = dma_fence_get_status(f);
 
 		dma_fence_put(f);
 	}
@@ -260,6 +319,8 @@ int loonggpu_sync_clone(struct loonggpu_sync *source, struct loonggpu_sync *clon
 	struct hlist_node *tmp;
 	struct dma_fence *f;
 	int i, r;
+	if (source->error && !clone->error)
+		clone->error = source->error;
 
 	hash_for_each_safe(source->fences, i, tmp, e, node) {
 		f = e->fence;
@@ -268,6 +329,8 @@ int loonggpu_sync_clone(struct loonggpu_sync *source, struct loonggpu_sync *clon
 			if (r)
 				return r;
 		} else {
+			if (dma_fence_get_status(f) < 0 && !clone->error)
+				clone->error = dma_fence_get_status(f);
 			hash_del(&e->node);
 			dma_fence_put(f);
 			kmem_cache_free(loonggpu_sync_slab, e);
@@ -290,13 +353,18 @@ int loonggpu_sync_wait(struct loonggpu_sync *sync, bool intr)
 		r = dma_fence_wait(e->fence, intr);
 		if (r)
 			return r;
+		if (dma_fence_get_status(e->fence) < 0) {
+			if (!sync->error)
+				sync->error = dma_fence_get_status(e->fence);
+			return sync->error;
+		}
 
 		hash_del(&e->node);
 		dma_fence_put(e->fence);
 		kmem_cache_free(loonggpu_sync_slab, e);
 	}
 
-	return 0;
+	return sync->error;
 }
 
 /**

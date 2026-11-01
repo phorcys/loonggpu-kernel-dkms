@@ -94,6 +94,15 @@ static u32 loonggpu_fence_read(struct loonggpu_ring *ring)
 	return seq;
 }
 
+static bool loonggpu_fence_seq_valid(u32 last, u32 observed, u32 emitted)
+{
+	/* A CPU force-completion can overtake an old DMA write. Never let a
+	 * stale write move the completed prefix backwards or signal new slots.
+	 * Outstanding depth is bounded well below 2^31, including u32 wrap. */
+	return (s32)(observed - last) >= 0 &&
+	       (s32)(emitted - observed) >= 0;
+}
+
 /**
  * loonggpu_fence_emit - emit a fence on the requested ring
  *
@@ -111,12 +120,38 @@ int loonggpu_fence_emit(struct loonggpu_ring *ring, struct dma_fence **f,
 	struct dma_fence __rcu **ptr;
 	uint32_t seq;
 	int r;
+	if (!f)
+		return -EINVAL;
+	*f = NULL;
 
 	fence = kmem_cache_alloc(loonggpu_fence_slab, GFP_KERNEL);
 	if (fence == NULL)
 		return -ENOMEM;
 
-	seq = ++ring->fence_drv.sync_seq;
+	if (WARN_ON(ring->pending_seq_valid)) {
+		kmem_cache_free(loonggpu_fence_slab, fence);
+		return -EBUSY;
+	}
+	seq = ring->fence_drv.sync_seq + 1;
+	ptr = &ring->fence_drv.fences[seq & ring->fence_drv.num_fences_mask];
+	if (unlikely(rcu_dereference_protected(*ptr, 1))) {
+		struct dma_fence *old;
+
+		rcu_read_lock();
+		old = dma_fence_get_rcu_safe(ptr);
+		rcu_read_unlock();
+		if (old) {
+			/* emit_lock/admission may be held. Waiting for GPU progress
+			 * here can deadlock the recovery which must close admission
+			 * and reset this ring. A live slot is backpressure. */
+			r = dma_fence_is_signaled(old) ? 0 : -EBUSY;
+			dma_fence_put(old);
+			if (r) {
+				kmem_cache_free(loonggpu_fence_slab, fence);
+				return r;
+			}
+		}
+	}
 	fence->ring = ring;
 	dma_fence_init(&fence->base, &loonggpu_fence_ops,
 		       &ring->fence_drv.lock,
@@ -125,27 +160,12 @@ int loonggpu_fence_emit(struct loonggpu_ring *ring, struct dma_fence **f,
 	loonggpu_ring_emit_fence(ring, ring->fence_drv.gpu_addr,
 			       seq, flags | LOONGGPU_FENCE_FLAG_INT);
 
-	ptr = &ring->fence_drv.fences[seq & ring->fence_drv.num_fences_mask];
-	if (unlikely(rcu_dereference_protected(*ptr, 1))) {
-		struct dma_fence *old;
-
-		rcu_read_lock();
-		old = dma_fence_get_rcu_safe(ptr);
-		rcu_read_unlock();
-
-		if (old) {
-			r = dma_fence_wait(old, false);
-			dma_fence_put(old);
-			if (r)
-				return r;
-		}
-	}
-
-	/* This function can't be called concurrently anyway, otherwise
-	 * emitting the fence would mess up the hardware ring buffer.
-	 */
-	rcu_assign_pointer(*ptr, dma_fence_get(&fence->base));
-
+	/* Do not expose this fence or advance sync_seq until the entire frame,
+	 * including padding, has passed the checked commit. */
+	ring->pending_fence = &fence->base;
+	ring->pending_fence_out = f;
+	ring->pending_seq = seq;
+	ring->pending_seq_valid = true;
 	*f = &fence->base;
 
 	return 0;
@@ -168,26 +188,115 @@ int loonggpu_fence_emit_polling(struct loonggpu_ring *ring, uint32_t *s)
 	if (!s)
 		return -EINVAL;
 
-	seq = ++ring->fence_drv.sync_seq;
+	if (WARN_ON(ring->pending_seq_valid))
+		return -EBUSY;
+	seq = ring->fence_drv.sync_seq + 1;
 	loonggpu_ring_emit_fence(ring, ring->fence_drv.gpu_addr,
 			       seq, 0);
+	ring->pending_seq = seq;
+	ring->pending_seq_valid = true;
 
 	*s = seq;
 
 	return 0;
 }
 
+void loonggpu_fence_publish_pending(struct loonggpu_ring *ring)
+{
+	struct loonggpu_fence_driver *drv = &ring->fence_drv;
+	struct dma_fence *old = NULL;
+	unsigned long flags;
+
+	if (!ring->pending_seq_valid)
+		return;
+	spin_lock_irqsave(&drv->lock, flags);
+	if (ring->pending_fence) {
+		struct dma_fence __rcu **ptr =
+			&drv->fences[ring->pending_seq & drv->num_fences_mask];
+		old = rcu_dereference_protected(*ptr, lockdep_is_held(&drv->lock));
+		rcu_assign_pointer(*ptr, dma_fence_get(ring->pending_fence));
+	}
+	WRITE_ONCE(drv->sync_seq, ring->pending_seq);
+	spin_unlock_irqrestore(&drv->lock, flags);
+	/* The old slot was waited before encoding this frame.  A concurrent
+	 * fence_process either detached it first or left its slot ref here. */
+	dma_fence_put(old);
+	ring->pending_fence = NULL;
+	ring->pending_fence_out = NULL;
+	ring->pending_seq_valid = false;
+}
+
+void loonggpu_fence_cancel_pending(struct loonggpu_ring *ring)
+{
+	if (ring->pending_fence_out) {
+		struct dma_fence *fence = ring->pending_fence;
+		*ring->pending_fence_out = NULL;
+		dma_fence_put(fence);
+	}
+	ring->pending_fence = NULL;
+	ring->pending_fence_out = NULL;
+	ring->pending_seq_valid = false;
+}
+
+/*
+ * Fallback completion interval, in milliseconds.
+ *
+ * 0 (the default) keeps LOONGGPU_FENCE_JIFFIES_TIMEOUT, i.e. HZ/2.  A non-zero
+ * value is a test knob, not a policy: the end-of-pipe interrupt is rarely lost,
+ * so the path that matters most - "the timer ended it, and a later completion
+ * confirmed it drained" - cannot be observed at natural rates.  Shortening the
+ * interval makes that path common, so it can be exercised on hardware.
+ *
+ * Writable at run time on purpose: every timer armed afterwards uses the new
+ * value, and 0 restores the default behaviour without a reload.
+ */
+static unsigned int loonggpu_fence_timeout_ms;
+module_param_named(fence_timeout_ms, loonggpu_fence_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(fence_timeout_ms,
+		 "fallback fence completion interval in ms (0 = HZ/2)");
+
 /**
  * loonggpu_fence_schedule_fallback - schedule fallback check
  *
  * @ring: pointer to struct loonggpu_ring
  *
- * Start a timer as fallback to our interrupts.
+ * Start a timer as fallback to the interrupts.
  */
 static void loonggpu_fence_schedule_fallback(struct loonggpu_ring *ring)
 {
-	mod_timer(&ring->fence_drv.fallback_timer,
-		  jiffies + LOONGGPU_FENCE_JIFFIES_TIMEOUT);
+	unsigned long timeout = LOONGGPU_FENCE_JIFFIES_TIMEOUT;
+	unsigned int ms = READ_ONCE(loonggpu_fence_timeout_ms);
+
+	if (ms)
+		timeout = max_t(unsigned long, msecs_to_jiffies(ms), 1);
+	mod_timer(&ring->fence_drv.fallback_timer, jiffies + timeout);
+}
+
+/**
+ * loonggpu_fence_rearm_if_pending - keep observing while a fence is outstanding
+ *
+ * @ring: pointer to struct loonggpu_ring
+ *
+ * The paths that could not consume a sample (the writeback word was stale,
+ * backward or ahead of what was emitted) still have to keep watching: a lost
+ * end-of-pipe interrupt leaves exactly that state, and the fallback timer is
+ * then the only observer left.  Dropping it there turns one missed interrupt
+ * into a submission that waits forever.
+ *
+ * It must not do the opposite either - arm a timer for an idle ring (it would
+ * spin for the life of the module) or resurrect one after the driver went down
+ * (fini/suspend clear initialized).
+ */
+static void loonggpu_fence_rearm_if_pending(struct loonggpu_ring *ring)
+{
+	struct loonggpu_fence_driver *drv = &ring->fence_drv;
+
+	if (!READ_ONCE(drv->initialized))
+		return;
+	if (READ_ONCE(drv->sync_seq) == atomic_read(&drv->last_seq))
+		return;
+
+	loonggpu_fence_schedule_fallback(ring);
 }
 
 /**
@@ -207,11 +316,20 @@ void loonggpu_fence_process(struct loonggpu_ring *ring)
 	do {
 		last_seq = atomic_read(&ring->fence_drv.last_seq);
 		seq = loonggpu_fence_read(ring);
+		if (!loonggpu_fence_seq_valid(last_seq, seq, READ_ONCE(drv->sync_seq))) {
+			/*
+			 * The sample is stale, backward or ahead of the emitted
+			 * sequence: it must not move the completed prefix, and it
+			 * must not stop the observation either (see
+			 * loonggpu_fence_rearm_if_pending()).
+			 */
+			loonggpu_fence_rearm_if_pending(ring);
+			return;
+		}
 
 	} while (atomic_cmpxchg(&drv->last_seq, last_seq, seq) != last_seq);
 
-	if (seq != ring->fence_drv.sync_seq)
-		loonggpu_fence_schedule_fallback(ring);
+	loonggpu_fence_rearm_if_pending(ring);
 
 	if (unlikely(seq == last_seq))
 		return;
@@ -221,14 +339,18 @@ void loonggpu_fence_process(struct loonggpu_ring *ring)
 
 	do {
 		struct dma_fence *fence, **ptr;
+		unsigned long flags;
 
 		++last_seq;
 		last_seq &= drv->num_fences_mask;
 		ptr = &drv->fences[last_seq];
 
 		/* There is always exactly one thread signaling this fence slot */
-		fence = rcu_dereference_protected(*ptr, 1);
+		spin_lock_irqsave(&drv->lock, flags);
+		fence = rcu_dereference_protected(*ptr,
+						 lockdep_is_held(&drv->lock));
 		RCU_INIT_POINTER(*ptr, NULL);
+		spin_unlock_irqrestore(&drv->lock, flags);
 
 		if (!fence)
 			continue;
@@ -238,10 +360,35 @@ void loonggpu_fence_process(struct loonggpu_ring *ring)
 	} while (last_seq != seq);
 }
 
+/*
+ * The interrupt entry point.
+ *
+ * This is the only path that observes the event the ISA calls "interrupt at
+ * pipe completion", so it is where the writeback word is sampled against the
+ * interrupt ordinal.  The sample is taken before loonggpu_fence_process()
+ * consumes the word, so it belongs to this interrupt.
+ */
+void loonggpu_fence_irq(struct loonggpu_ring *ring)
+{
+	struct loonggpu_fence_driver *drv = &ring->fence_drv;
+	s32 lag;
+	u32 irq;
+
+	irq = (u32)atomic_inc_return(&drv->qual_irq);
+	lag = (s32)(loonggpu_fence_read(ring) - (drv->qual_base + irq));
+	if (!drv->qual_samples || lag > drv->qual_lag_max)
+		drv->qual_lag_max = lag;
+	if (!drv->qual_samples || lag < drv->qual_lag_min)
+		drv->qual_lag_min = lag;
+	drv->qual_samples++;
+
+	loonggpu_fence_process(ring);
+}
+
 /**
  * loonggpu_fence_fallback - fallback for hardware interrupts
  *
- * @work: delayed work item
+ * @t: the expired fallback timer
  *
  * Checks for fence activity.
  */
@@ -250,6 +397,10 @@ static void loonggpu_fence_fallback(struct timer_list *t)
 	struct loonggpu_ring *ring = lg_from_timer(ring, t,
 					      fence_drv.fallback_timer);
 
+	/* Counted apart from the interrupt path: a rising timer count means
+	 * interrupts are being lost, which is a fault to report and not a
+	 * completion mechanism to lean on. */
+	atomic_inc(&ring->fence_drv.qual_timer);
 	loonggpu_fence_process(ring);
 }
 
@@ -286,6 +437,44 @@ int loonggpu_fence_wait_empty(struct loonggpu_ring *ring)
 }
 
 /**
+ * loonggpu_fence_wait_empty_timeout - bounded wait for the last fence
+ *
+ * @ring: ring index the fence is associated with
+ * @timeout_ms: how long to wait, in milliseconds
+ *
+ * Same target as loonggpu_fence_wait_empty(), but bounded so a submit path can
+ * refuse instead of blocking forever.  It waits on the &dma_fence, which signals
+ * when the pipe has finished the submission, not on the writeback word, which
+ * the command processor writes as soon as it issues the packet.
+ *
+ * Returns 1 when the fence signalled or the ring has no fence to wait for, 0 on
+ * timeout, <0 on error.
+ */
+signed long loonggpu_fence_wait_empty_timeout(struct loonggpu_ring *ring,
+					     unsigned long timeout_ms)
+{
+	uint64_t seq = READ_ONCE(ring->fence_drv.sync_seq);
+	struct dma_fence *fence, **ptr;
+	signed long r;
+
+	if (!seq)
+		return 1;
+
+	ptr = &ring->fence_drv.fences[seq & ring->fence_drv.num_fences_mask];
+	rcu_read_lock();
+	fence = rcu_dereference(*ptr);
+	if (!fence || !dma_fence_get_rcu(fence)) {
+		rcu_read_unlock();
+		return 1;
+	}
+	rcu_read_unlock();
+
+	r = dma_fence_wait_timeout(fence, false, msecs_to_jiffies(timeout_ms));
+	dma_fence_put(fence);
+	return r;
+}
+
+/**
  * loonggpu_fence_wait_polling - busy wait for givn sequence number
  *
  * @ring: ring index the fence is associated with
@@ -315,15 +504,14 @@ signed long loonggpu_fence_wait_polling(struct loonggpu_ring *ring,
  * @ring: ring the fence is associated with
  *
  * Get the number of fences emitted on the requested ring (all asics).
- * Returns the number of emitted fences on the ring.  Used by the
- * dynpm code to ring track activity.
+ * Returns the number of emitted fences on the ring.
  */
 unsigned loonggpu_fence_count_emitted(struct loonggpu_ring *ring)
 {
 	uint64_t emitted;
 
-	/* We are not protected by ring lock when reading the last sequence
-	 * but it's ok to report slightly wrong fence count here.
+	/* The last sequence is read without the ring lock, which is fine for
+	 * a slightly wrong fence count here.
 	 */
 	loonggpu_fence_process(ring);
 	emitted = 0x100000000ull;
@@ -353,7 +541,32 @@ int loonggpu_fence_driver_start_ring(struct loonggpu_ring *ring,
 
 	ring->fence_drv.cpu_addr = &adev->wb.wb[ring->fence_offs];
 	ring->fence_drv.gpu_addr = adev->wb.gpu_addr + (ring->fence_offs * 4);
+	/*
+	 * The fence writeback is the one address this driver hands the hardware
+	 * that no audit looks at: it is emitted into the ring, not into a command
+	 * stream the client builds.  A zero here would make every completed
+	 * submission write to address 0.  Record the value and refuse a zero.
+	 */
+	if (!ring->fence_drv.gpu_addr) {
+		dev_err(adev->dev,
+			"ring %u: fence writeback address is 0; a completed submission would write to address 0\n",
+			ring->idx);
+		return -EINVAL;
+	}
+	dev_info(adev->dev, "fence ring=%s gpu_addr=0x%llx cpu=%p\n",
+		 ring->name, (unsigned long long)ring->fence_drv.gpu_addr,
+		 ring->fence_drv.cpu_addr);
 	loonggpu_fence_write(ring, atomic_read(&ring->fence_drv.last_seq));
+
+	/* A fresh qualification window starts here: the first interrupt after
+	 * this point belongs to the first fence this ring emits. */
+	ring->fence_drv.qual_base = READ_ONCE(ring->fence_drv.sync_seq);
+	ring->fence_drv.qual_lag_max = 0;
+	ring->fence_drv.qual_lag_min = 0;
+	ring->fence_drv.qual_samples = 0;
+	atomic_set(&ring->fence_drv.qual_irq, 0);
+	atomic_set(&ring->fence_drv.qual_timer, 0);
+
 	loonggpu_irq_get(adev, irq_src, irq_type);
 
 	ring->fence_drv.irq_src = irq_src;
@@ -460,8 +673,8 @@ void loonggpu_fence_driver_fini(struct loonggpu_device *adev)
 			continue;
 		r = loonggpu_fence_wait_empty(ring);
 		if (r) {
-			/* no need to trigger GPU reset as we are unloading */
-			loonggpu_fence_driver_force_completion(ring);
+			/* no need to trigger a GPU reset while unloading */
+			loonggpu_fence_driver_force_completion(ring, NULL);
 		}
 		loonggpu_irq_put(adev, ring->fence_drv.irq_src,
 			       ring->fence_drv.irq_type);
@@ -496,7 +709,7 @@ void loonggpu_fence_driver_suspend(struct loonggpu_device *adev)
 		r = loonggpu_fence_wait_empty(ring);
 		if (r) {
 			/* delay GPU reset to resume */
-			loonggpu_fence_driver_force_completion(ring);
+			loonggpu_fence_driver_force_completion(ring, NULL);
 		}
 
 		/* disable the interrupt */
@@ -533,15 +746,66 @@ void loonggpu_fence_driver_resume(struct loonggpu_device *adev)
 }
 
 /**
- * loonggpu_fence_driver_force_completion - force signal latest fence of ring
+ * loonggpu_fence_driver_force_completion - end every outstanding fence
  *
  * @ring: fence of the ring to signal
+ * @timedout_fence: fence of the timed-out job, or NULL
  *
+ * Preserve error identity: the timed-out fence is signalled with -ETIME and
+ * every other pending fence with -ECANCELED, so a reset is never reported as
+ * successful GPU work.
+ *
+ * It does not touch the writeback word: that word is the driver's only
+ * observation of command-processor progress, and writing sync_seq into it
+ * manufactures a drain that never happened.  The fences are detached from the
+ * slot table and signalled directly instead, so every waiter wakes with an
+ * error and the access fence of each job stays unsignalled: nothing can mistake
+ * this for a clean completion or authorise reusing memory on it.
  */
-void loonggpu_fence_driver_force_completion(struct loonggpu_ring *ring)
+void loonggpu_fence_driver_force_completion(struct loonggpu_ring *ring,
+					    struct dma_fence *timedout_fence)
 {
-	loonggpu_fence_write(ring, ring->fence_drv.sync_seq);
-	loonggpu_fence_process(ring);
+	struct loonggpu_fence_driver *drv = &ring->fence_drv;
+	struct dma_fence *fence;
+	unsigned long flags;
+	unsigned int i;
+
+	for (;;) {
+		fence = NULL;
+		spin_lock_irqsave(&drv->lock, flags);
+		for (i = 0; i <= drv->num_fences_mask; ++i) {
+			fence = rcu_dereference_protected(drv->fences[i],
+							  lockdep_is_held(&drv->lock));
+			if (!fence)
+				continue;
+			RCU_INIT_POINTER(drv->fences[i], NULL);
+			if (!dma_fence_is_signaled_locked(fence)) {
+				/* Keep the timed-out submission distinguishable
+				 * from the collateral work that never ran. */
+				if (fence == timedout_fence) {
+					dma_fence_set_error(fence, -ETIME);
+				} else {
+					dma_fence_set_error(fence, -ECANCELED);
+				}
+				/* Signalled while detached: a later real
+				 * completion cannot signal it a second time. */
+				dma_fence_signal_locked(fence);
+			}
+			break;
+		}
+		spin_unlock_irqrestore(&drv->lock, flags);
+		if (!fence)
+			break;
+		dma_fence_put(fence);
+	}
+
+	/* Nothing is outstanding any more, so the accounting has to say so -
+	 * by moving the software watermark only.  A later, real writeback with a
+	 * lower value is rejected by loonggpu_fence_seq_valid(), which is what
+	 * keeps this from being undone by a stale DMA write. */
+	spin_lock_irqsave(&drv->lock, flags);
+	atomic_set(&drv->last_seq, READ_ONCE(drv->sync_seq));
+	spin_unlock_irqrestore(&drv->lock, flags);
 }
 
 /*
@@ -634,6 +898,22 @@ static int loonggpu_debugfs_fence_info(struct seq_file *m, void *data)
 		loonggpu_fence_process(ring);
 
 		seq_printf(m, "--- ring %d (%s) ---\n", i, ring->name);
+		/*
+		 * The writeback word against the documented pipe-completion
+		 * event.  The lag stays 0 while the word is written only after
+		 * the pipe drained; a lag that grows with submission depth means
+		 * it is written at issue time, and then no reuse may be
+		 * authorised from it.  A rising timer count means interrupts are
+		 * being lost.
+		 */
+		seq_printf(m,
+			   "Qual irq %d timer %d base %u lag[%d..%d] samples %u\n",
+			   atomic_read(&ring->fence_drv.qual_irq),
+			   atomic_read(&ring->fence_drv.qual_timer),
+			   ring->fence_drv.qual_base,
+			   ring->fence_drv.qual_lag_min,
+			   ring->fence_drv.qual_lag_max,
+			   ring->fence_drv.qual_samples);
 		seq_printf(m, "Last signaled fence 0x%08x\n",
 			   atomic_read(&ring->fence_drv.last_seq));
 		seq_printf(m, "Last emitted        0x%08x\n",

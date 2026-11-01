@@ -24,8 +24,12 @@ enum loonggpu_sync_mode {
 struct loonggpu_sync {
 	DECLARE_HASHTABLE(fences, 4);
 	struct dma_fence	*last_vm_update;
+	/* Sticky error of a required dependency already observed terminal. */
+	int error;
 };
 
+void loonggpu_sync_count_owners(struct loonggpu_sync *sync, unsigned *total,
+				unsigned *client, unsigned *vm);
 void loonggpu_sync_create(struct loonggpu_sync *sync);
 int loonggpu_sync_fence(struct loonggpu_device *adev, struct loonggpu_sync *sync,
 		      struct dma_fence *f, bool explicit);

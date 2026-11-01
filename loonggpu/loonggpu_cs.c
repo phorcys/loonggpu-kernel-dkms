@@ -1,5 +1,6 @@
 #include <linux/pagemap.h>
 #include <linux/file.h>
+#include <linux/overflow.h>
 #include <linux/sync_file.h>
 #include "loonggpu.h"
 #include "loonggpu_drm.h"
@@ -32,7 +33,7 @@ static int loonggpu_cs_user_fence_chunk(struct loonggpu_cs_parser *p,
 	lg_drm_gem_object_put(gobj);
 
 	size = loonggpu_bo_size(p->uf_entry.robj);
-	if (size != PAGE_SIZE || (data->offset + 8) > size) {
+	if (size != PAGE_SIZE || data->offset > size - sizeof(u64)) {
 		r = -EINVAL;
 		goto error_unref;
 	}
@@ -76,19 +77,104 @@ error_free:
 	return r;
 }
 
+/*
+ * CS chunk schema.
+ *
+ * The shape is validated first: unknown ids are rejected before any payload is
+ * copied, fixed-struct chunks must be exactly one structure, array chunks must
+ * divide evenly by their record size, and a singleton chunk may appear only
+ * once so a repeated one cannot overwrite and leak the object already taken.
+ */
+#define LOONGGPU_CS_MAX_CHUNKS		4096
+#define LOONGGPU_CS_MAX_CHUNK_DW	(1u << 20)	/* 4 MiB per chunk */
+
+static bool loonggpu_cs_chunk_singleton(uint32_t chunk_id)
+{
+	switch (chunk_id) {
+	case LOONGGPU_CHUNK_ID_FENCE:
+	case LOONGGPU_CHUNK_ID_DEPENDENCIES:
+	case LOONGGPU_CHUNK_ID_SYNCOBJ_IN:
+	case LOONGGPU_CHUNK_ID_SYNCOBJ_OUT:
+	case LOONGGPU_CHUNK_ID_BO_HANDLES:
+	case LOONGGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT:
+	case LOONGGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static int loonggpu_cs_chunk_check_length(uint32_t chunk_id, uint32_t length_dw)
+{
+	u64 bytes = (u64)length_dw * sizeof(uint32_t);
+
+	switch (chunk_id) {
+	case LOONGGPU_CHUNK_ID_IB:
+		if (bytes != sizeof(struct drm_loonggpu_cs_chunk_ib))
+			return -EINVAL;
+		break;
+	case LOONGGPU_CHUNK_ID_FENCE:
+		if (bytes != sizeof(struct drm_loonggpu_cs_chunk_fence))
+			return -EINVAL;
+		break;
+	case LOONGGPU_CHUNK_ID_BO_HANDLES:
+		/* Variable length; the list header plus bo_number records is
+		 * checked after the payload is available. */
+		if (bytes < sizeof(struct drm_loonggpu_bo_list_in))
+			return -EINVAL;
+		break;
+	case LOONGGPU_CHUNK_ID_DEPENDENCIES:
+		if (!bytes || bytes % sizeof(struct drm_loonggpu_cs_chunk_dep))
+			return -EINVAL;
+		break;
+	case LOONGGPU_CHUNK_ID_SYNCOBJ_IN:
+	case LOONGGPU_CHUNK_ID_SYNCOBJ_OUT:
+		if (!bytes || bytes % sizeof(struct drm_loonggpu_cs_chunk_sem))
+			return -EINVAL;
+		break;
+	case LOONGGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT:
+	case LOONGGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL:
+		if (!bytes || bytes % sizeof(struct drm_loonggpu_cs_chunk_syncobj))
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static int loonggpu_cs_parser_init(struct loonggpu_cs_parser *p, union drm_loonggpu_cs *cs)
 {
 	struct loonggpu_fpriv *fpriv = p->filp->driver_priv;
 	struct loonggpu_vm *vm = &fpriv->vm;
 	uint64_t *chunk_array_user;
 	uint64_t *chunk_array;
-	unsigned size, num_ibs = 0;
+	size_t size;
+	unsigned num_ibs = 0;
 	uint32_t uf_offset = 0;
+	uint32_t seen_singletons = 0;
 	int i;
 	int ret;
 
-	if (cs->in.num_chunks == 0)
-		return 0;
+	/*
+	 * A submission with no chunks cannot name an engine and cannot carry an
+	 * IB, so it is never valid.  Accepting it leaves p->job and p->ring NULL
+	 * for loonggpu_cs_ib_fill(), which then dereferences p->ring on its way
+	 * out: any render-node client could oops the kernel with
+	 * DRM_IOCTL_LOONGGPU_CS {num_chunks = 0}.
+	 */
+	if (cs->in.num_chunks == 0 ||
+	    cs->in.num_chunks > LOONGGPU_CS_MAX_CHUNKS)
+		return -EINVAL;
+
+	/*
+	 * The residency set lives in this parser from here on.  It has to be
+	 * initialised before loonggpu_cs_ib_fill(), because ib_fill calls
+	 * loonggpu_ib_validate(), which walks this list; the parser is a zeroed
+	 * stack object, so a walk that runs earlier starts from a NULL head.
+	 */
+	INIT_LIST_HEAD(&p->validated);
 
 	chunk_array = kmalloc_array(cs->in.num_chunks, sizeof(uint64_t), GFP_KERNEL);
 	if (!chunk_array)
@@ -127,6 +213,7 @@ static int loonggpu_cs_parser_init(struct loonggpu_cs_parser *p, union drm_loong
 	for (i = 0; i < p->nchunks; i++) {
 		struct drm_loonggpu_cs_chunk __user **chunk_ptr = NULL;
 		struct drm_loonggpu_cs_chunk user_chunk;
+		uint64_t payload_bytes;
 		uint32_t __user *cdata;
 
 		chunk_ptr = u64_to_user_ptr(chunk_array[i]);
@@ -136,10 +223,36 @@ static int loonggpu_cs_parser_init(struct loonggpu_cs_parser *p, union drm_loong
 			i--;
 			goto free_partial_kdata;
 		}
+
+		/* Reject unknown, misshaped and repeated singleton chunks
+		 * before any payload is allocated or copied. */
+		if (user_chunk.length_dw > LOONGGPU_CS_MAX_CHUNK_DW) {
+			ret = -EINVAL;
+			i--;
+			goto free_partial_kdata;
+		}
+		ret = loonggpu_cs_chunk_check_length(user_chunk.chunk_id,
+						     user_chunk.length_dw);
+		if (ret) {
+			i--;
+			goto free_partial_kdata;
+		}
+		if (loonggpu_cs_chunk_singleton(user_chunk.chunk_id)) {
+			u32 bit = BIT(user_chunk.chunk_id);
+
+			if (seen_singletons & bit) {
+				ret = -EINVAL;
+				i--;
+				goto free_partial_kdata;
+			}
+			seen_singletons |= bit;
+		}
+
 		p->chunks[i].chunk_id = user_chunk.chunk_id;
 		p->chunks[i].length_dw = user_chunk.length_dw;
 
-		size = p->chunks[i].length_dw;
+		size = user_chunk.length_dw;
+		payload_bytes = (u64)size * sizeof(uint32_t);
 		cdata = u64_to_user_ptr(user_chunk.chunk_data);
 
 		p->chunks[i].kdata = kvmalloc_array(size, sizeof(uint32_t), GFP_KERNEL);
@@ -148,8 +261,7 @@ static int loonggpu_cs_parser_init(struct loonggpu_cs_parser *p, union drm_loong
 			i--;
 			goto free_partial_kdata;
 		}
-		size *= sizeof(uint32_t);
-		if (copy_from_user(p->chunks[i].kdata, cdata, size)) {
+		if (copy_from_user(p->chunks[i].kdata, cdata, payload_bytes)) {
 			ret = -EFAULT;
 			goto free_partial_kdata;
 		}
@@ -160,12 +272,6 @@ static int loonggpu_cs_parser_init(struct loonggpu_cs_parser *p, union drm_loong
 			break;
 
 		case LOONGGPU_CHUNK_ID_FENCE:
-			size = sizeof(struct drm_loonggpu_cs_chunk_fence);
-			if (p->chunks[i].length_dw * sizeof(uint32_t) < size) {
-				ret = -EINVAL;
-				goto free_partial_kdata;
-			}
-
 			ret = loonggpu_cs_user_fence_chunk(p, p->chunks[i].kdata,
 							 &uf_offset);
 			if (ret)
@@ -173,9 +279,16 @@ static int loonggpu_cs_parser_init(struct loonggpu_cs_parser *p, union drm_loong
 
 			break;
 
-		case LOONGGPU_CHUNK_ID_BO_HANDLES:
-			size = sizeof(struct drm_loonggpu_bo_list_in);
-			if (p->chunks[i].length_dw * sizeof(uint32_t) < size) {
+		case LOONGGPU_CHUNK_ID_BO_HANDLES: {
+			struct drm_loonggpu_bo_list_in *in = p->chunks[i].kdata;
+			u64 need;
+
+			/* The header, plus bo_number records of bo_info_size
+			 * bytes, must fit in the payload that was copied. */
+			if (check_mul_overflow((u64)in->bo_number,
+					       (u64)in->bo_info_size, &need) ||
+			    check_add_overflow(need, (u64)sizeof(*in), &need) ||
+			    need > payload_bytes) {
 				ret = -EINVAL;
 				goto free_partial_kdata;
 			}
@@ -185,6 +298,7 @@ static int loonggpu_cs_parser_init(struct loonggpu_cs_parser *p, union drm_loong
 				goto free_partial_kdata;
 
 			break;
+		}
 
 		case LOONGGPU_CHUNK_ID_DEPENDENCIES:
 		case LOONGGPU_CHUNK_ID_SYNCOBJ_IN:
@@ -194,6 +308,7 @@ static int loonggpu_cs_parser_init(struct loonggpu_cs_parser *p, union drm_loong
 			break;
 
 		default:
+			/* Unreachable: check_length() rejected unknown ids. */
 			ret = -EINVAL;
 			goto free_partial_kdata;
 		}
@@ -386,15 +501,14 @@ static int loonggpu_cs_bo_validate(struct loonggpu_cs_parser *p,
 	if (lg_bo_pin_count(bo))
 		return 0;
 
-	/* Don't move this buffer if we have depleted our allowance
-	 * to move it. Don't move anything if the threshold is zero.
+	/* Don't move this buffer once the allowance to move it is
+	 * depleted; don't move anything if the threshold is zero.
 	 */
 	if (p->bytes_moved < p->bytes_moved_threshold) {
 		if (!loonggpu_gmc_vram_full_visible(&adev->gmc) &&
 		    (bo->flags & LOONGGPU_GEM_CREATE_CPU_ACCESS_REQUIRED)) {
 			/* And don't move a CPU_ACCESS_REQUIRED BO to limited
-			 * visible VRAM if we've depleted our allowance to do
-			 * that.
+			 * visible VRAM if that allowance is depleted.
 			 */
 			if (p->bytes_moved_vis < p->bytes_moved_vis_threshold)
 				domain = bo->preferred_domains;
@@ -444,26 +558,26 @@ static bool loonggpu_cs_try_evict(struct loonggpu_cs_parser *p,
 		bool update_bytes_moved_vis;
 		uint32_t other;
 
-		/* If we reached our current BO we can forget it */
+		/* Stop at the BO being validated */
 		if (candidate->robj == validated)
 			break;
 
-		/* We can't move pinned BOs here */
+		/* Pinned BOs cannot be moved here */
 		if (lg_bo_pin_count(bo))
 			continue;
 
 		other = loonggpu_mem_type_to_domain(lg_get_bo_mem_type(bo));
 
-		/* Check if this BO is in one of the domains we need space for */
+		/* Check whether this BO is in a domain for which space is needed */
 		if (!(other & domain))
 			continue;
 
-		/* Check if we can move this BO somewhere else */
+		/* Check whether this BO can move somewhere else */
 		other = bo->allowed_domains & ~domain;
 		if (!other)
 			continue;
 
-		/* Good we can try to move this BO somewhere else */
+		/* The BO can move elsewhere: try that */
 		update_bytes_moved_vis =
 				!loonggpu_gmc_vram_full_visible(&adev->gmc) &&
 				loonggpu_bo_in_cpu_visible_vram(bo);
@@ -518,7 +632,7 @@ static int loonggpu_cs_list_validate(struct loonggpu_cs_parser *p,
 		if (usermm && usermm != current->mm)
 			return -EPERM;
 
-		/* Check if we have user pages and nobody bound the BO already */
+		/* Check whether user pages exist and nobody bound the BO yet */
 		if (loonggpu_ttm_tt_userptr_needs_pages(bo->tbo.ttm) &&
 		    lobj->user_pages) {
 			loonggpu_bo_placement_from_domain(bo,
@@ -576,8 +690,16 @@ static int loonggpu_cs_parser_bos(struct loonggpu_cs_parser *p,
 	}
 
 	loonggpu_bo_list_get_list(p->bo_list, &p->validated);
-	if (p->bo_list->first_userptr != p->bo_list->num_entries)
+	if (p->bo_list->first_userptr != p->bo_list->num_entries) {
 		p->mn = loonggpu_mn_get(p->adev, LOONGGPU_MN_TYPE_GFX);
+		if (IS_ERR(p->mn)) {
+			/* loonggpu_mn_get() returns an ERR_PTR on -EINTR/-ENOMEM while
+			 * p->mn is later dereferenced by loonggpu_mn_lock(). */
+			r = PTR_ERR(p->mn);
+			p->mn = NULL;
+			goto error_free_pages;
+		}
+	}
 
 	INIT_LIST_HEAD(&duplicates);
 	loonggpu_vm_get_pd_bo(&fpriv->vm, &p->validated, &p->vm_pd);
@@ -603,8 +725,8 @@ static int loonggpu_cs_parser_bos(struct loonggpu_cs_parser *p,
 			if (loonggpu_ttm_tt_userptr_invalidated(bo->tbo.ttm,
 				 &e->user_invalidated) && e->user_pages) {
 
-				/* We acquired a page array, but somebody
-				 * invalidated it. Free it and try again
+				/* The page array was acquired but has been
+				 * invalidated. Free it and try again
 				 */
 				release_pages(e->user_pages,
 					      bo->tbo.ttm->num_pages);
@@ -627,7 +749,7 @@ static int loonggpu_cs_parser_bos(struct loonggpu_cs_parser *p,
 		/* Unreserve everything again. */
 		ttm_eu_backoff_reservation(&p->ticket, &p->validated);
 
-		/* We tried too many times, just abort */
+		/* Too many attempts, abort */
 		if (!--tries) {
 			r = -EDEADLK;
 			DRM_ERROR("deadlock in %s\n", __func__);
@@ -725,7 +847,7 @@ static int loonggpu_cs_sync_rings(struct loonggpu_cs_parser *p)
 
 	list_for_each_entry(e, &p->validated, tv.head) {
 		lg_dma_resv_t *resv = to_dma_resv(e->robj);
-		r = loonggpu_sync_resv(p->adev, &p->job->sync, resv, LOONGGPU_SYNC_ALWAYS, p->filp,
+		r = loonggpu_sync_resv(p->adev, &p->job->sync, resv, LOONGGPU_SYNC_ALWAYS, ((struct loonggpu_fpriv *)p->filp->driver_priv)->owner_cookie,
 				     loonggpu_bo_explicit_sync(e->robj));
 
 		if (r)
@@ -735,11 +857,12 @@ static int loonggpu_cs_sync_rings(struct loonggpu_cs_parser *p)
 }
 
 /**
- * cs_parser_fini() - clean parser states
+ * loonggpu_cs_parser_fini() - clean parser states
  * @parser:	parser structure holding parsing context.
  * @error:	error number
+ * @backoff:	whether the reservation still has to be backed off
  *
- * If error is set than unvalidate buffer, otherwise just free memory
+ * If error is set then unvalidate buffers, otherwise just free memory
  * used by parsing context.
  **/
 static void loonggpu_cs_parser_fini(struct loonggpu_cs_parser *parser, int error,
@@ -784,7 +907,14 @@ static int loonggpu_bo_vm_update_pte(struct loonggpu_cs_parser *p)
 	struct loonggpu_bo *bo;
 	int r;
 
-	r = loonggpu_vm_clear_freed(adev, vm, NULL);
+	/*
+	 * This function is about to publish the PTEs this submission depends on,
+	 * so a clear that was only postponed (device cannot submit, queue
+	 * retained) must not be read as "the range is gone".  The wrapper answers
+	 * -EAGAIN for that case; the job is not published and nothing was removed
+	 * from the queue.
+	 */
+	r = loonggpu_vm_clear_freed_published(adev, vm, NULL);
 	if (r)
 		return r;
 
@@ -855,6 +985,21 @@ static int loonggpu_cs_ib_vm_chunk(struct loonggpu_device *adev,
 	if (p->job->vm) {
 		p->job->vm_pd_addr = loonggpu_bo_gpu_offset(vm->root.base.bo);
 
+		/*
+		 * A client VM's page directory must sit at a real GPU offset.  A
+		 * zero here means the root BO was never validated, or was evicted
+		 * and not mapped back; programming that as the VMID's page
+		 * directory base makes the MMU walk from address 0 and fault on
+		 * the first page-table entry of the client's own VA.  That fault
+		 * cannot be resolved, so it quarantines the CPIPE; refuse the
+		 * submission instead of wedging the device.
+		 */
+		if (!p->job->vm_pd_addr) {
+			DRM_ERROR("VM %u: root page directory has no GPU offset; refusing submission\n",
+				  vm->pasid);
+			return -EINVAL;
+		}
+
 		r = loonggpu_bo_vm_update_pte(p);
 		if (r)
 			return r;
@@ -875,6 +1020,15 @@ static int loonggpu_cs_ib_fill(struct loonggpu_device *adev,
 	int i, j;
 	int r;
 
+	/*
+	 * Defense in depth for the NULL dereference described in
+	 * loonggpu_cs_parser_init(): a submission that never allocated a job
+	 * (or never selected an engine) must not reach the tail of this
+	 * function, which dereferences parser->ring.
+	 */
+	if (!parser->job)
+		return -EINVAL;
+
 	for (i = 0, j = 0; i < parser->nchunks && j < parser->job->num_ibs; i++) {
 		struct loonggpu_cs_chunk *chunk;
 		struct loonggpu_ib *ib;
@@ -892,6 +1046,21 @@ static int loonggpu_cs_ib_fill(struct loonggpu_device *adev,
 					 chunk_ib->ip_instance, chunk_ib->ring, &ring);
 		if (r)
 			return r;
+
+		/*
+		 * The mapper answered existence; this answers admission.  The
+		 * dereference of ring->funcs->parse_cs two statements below is only
+		 * safe for a registered engine, and a ring that is reloading or
+		 * parked for recovery must not take new work.  -EAGAIN stays
+		 * retryable and stays distinct from "no such engine" so that a
+		 * client can tell a paused ring from an absent one.
+		 */
+		r = loonggpu_ring_check_submit(ring);
+		if (r) {
+			DRM_DEBUG("submit to ip %u ring %u refused: %d\n",
+				  chunk_ib->ip_type, ring->idx, r);
+			return r;
+		}
 
 		if (chunk_ib->flags & LOONGGPU_IB_FLAG_PREAMBLE)
 			parser->job->preamble_status |=
@@ -913,9 +1082,34 @@ static int loonggpu_cs_ib_fill(struct loonggpu_device *adev,
 		ib->gpu_addr = chunk_ib->va_start;
 		ib->length_dw = chunk_ib->ib_bytes / 4;
 		ib->flags = chunk_ib->flags;
+		/* A client buffer has a client VA to check; a kernel IB is built by
+		 * the driver and its address is replaced by the SA offset inside
+		 * loonggpu_ib_get(). */
+		ib->client_owned = !ring->funcs->parse_cs;
+
+		/*
+		 * Admission runs in loonggpu_ib_admit(), after the residency set
+		 * exists: loonggpu_ib_bo_is_validated() compares against
+		 * parser->validated, which only loonggpu_cs_parser_bos() populates,
+		 * and that runs later.  Checking here would refuse every client
+		 * buffer.
+		 */
+		if (!ib->client_owned && chunk_ib->ib_bytes / 4 > 0x00ffffffu)
+			return -E2BIG;
+
+		/*
+		 * Capture the diagnostic edges of a client buffer while its BO is
+		 * still reserved.  The submit ledger reads this snapshot, never a
+		 * live mapping of a userspace BO, which can be gone by then.
+		 */
+		loonggpu_ib_snapshot(vm, ib);
 
 		j++;
 	}
+
+	/* No IB chunk: nothing named an engine, so there is no ring to wait on. */
+	if (!parser->ring)
+		return -EINVAL;
 
 	return loonggpu_ctx_wait_prev_fence(parser->ctx, parser->ring->idx);
 }
@@ -1109,7 +1303,6 @@ static int loonggpu_cs_process_syncobj_out_dep(struct loonggpu_cs_parser *p,
 	if (!p->post_deps)
 		return -ENOMEM;
 
-
 	for (i = 0; i < num_deps; ++i) {
 		p->post_deps[i].syncobj =
 			drm_syncobj_find(p->filp, deps[i].handle);
@@ -1178,39 +1371,78 @@ static int loonggpu_cs_submit(struct loonggpu_cs_parser *p,
 	struct loonggpu_bo_list_entry *e;
 	struct loonggpu_job *job;
 	uint64_t seq;
+	u64 admission_epoch = 0;
+	bool admission_held = false;
+	unsigned validated_count = 0;
 
 	int r;
 
 	job = p->job;
 	p->job = NULL;
 
-	r = lg_drm_sched_job_init(&job->base, entity, 1, p->filp, lg_drm_file_get_client_id(p->filp));
+	r = lg_drm_sched_job_init(&job->base, entity, 1, fpriv->owner_cookie, lg_drm_file_get_client_id(p->filp));
 	if (r)
 		goto error_unlock;
 
-	lg_drm_sched_job_arm(&job->base);
-
-	/* No memory allocation is allowed while holding the mn lock */
-	loonggpu_mn_lock(p->mn);
-	loonggpu_bo_list_for_each_userptr_entry(e, p->bo_list) {
-		struct loonggpu_bo *bo = e->robj;
-
-		if (loonggpu_ttm_tt_userptr_needs_pages(bo->tbo.ttm)) {
-			r = -ERESTARTSYS;
-			goto error_abort;
+	/* All allocations precede the MMU-notifier lock. Invalidation can
+	 * reclaim BOs and needs this lock; allocating here would invert it. */
+	if (job->resources) {
+		list_for_each_entry(e, &p->validated, tv.head)
+			validated_count++;
+		r = loonggpu_job_resources_reserve(job, validated_count);
+		if (r)
+			goto error_cleanup;
+		list_for_each_entry(e, &p->validated, tv.head) {
+			r = loonggpu_job_resources_add_bo(job, e->robj);
+			if (r)
+				goto error_cleanup;
+			/* Both access and result are published before these already
+			 * reserved BOs are unlocked. This is the total slot budget. */
+			r = lg_dma_resv_reserve_shared(to_dma_resv(e->robj), 2);
+			if (r)
+				goto error_cleanup;
 		}
 	}
 
-	job->owner = p->filp;
+	/* The final fallible userptr check precedes arm; arm implies push. */
+	loonggpu_mn_lock(p->mn);
+	loonggpu_bo_list_for_each_userptr_entry(e, p->bo_list) {
+		if (loonggpu_ttm_tt_userptr_needs_pages(e->robj->tbo.ttm)) {
+			r = -ERESTARTSYS;
+			goto error_mn;
+		}
+	}
+	r = loonggpu_admission_read_lock(p->adev, &admission_epoch);
+	if (r)
+		goto error_mn;
+	admission_held = true;
+	if (p->ctx->reset_epoch != atomic64_read(&p->adev->reset_epoch)) {
+		r = -ECANCELED;
+		goto error_mn;
+	}
+	job->admission_epoch = admission_epoch;
+
+	lg_drm_sched_job_arm(&job->base);
+	r = loonggpu_job_resources_arm(job);
+	if (r) {
+		dma_fence_set_error(&job->base.s_fence->finished, r);
+		/* The armed job still follows the mandatory push path below. */
+	}
+	job->owner = fpriv->owner_cookie;
 	p->fence = dma_fence_get(&job->base.s_fence->finished);
 
-	r = loonggpu_ctx_add_fence(p->ctx, ring, p->fence, &seq);
-	if (r) {
-		dma_fence_put(p->fence);
-		dma_fence_put(&job->base.s_fence->finished);
-		loonggpu_job_free(job);
-		loonggpu_mn_unlock(p->mn);
-		return r;
+	/* Register both facts under one sequence: the result the caller waits
+	 * on, and the retirement a later reuse decision needs. */
+	r = loonggpu_ctx_add_fence(p->ctx, ring, p->fence,
+				   job->resources ? job->resources->access_fence : NULL,
+				   &seq);
+	/* The current ctx_add_fence only takes a fence ref and updates a
+	 * preallocated slot; it cannot fail.  If that ever changes, the job must
+	 * still be pushed as an error job rather than discarded after arm. */
+	if (WARN_ON_ONCE(r)) {
+		dma_fence_set_error(p->fence, r);
+		/* Keep the armed job addressable by its real sequence.  A missing
+		 * slot here would make a later WAIT_CS look like success. */
 	}
 
 	loonggpu_cs_post_dependencies(p);
@@ -1229,20 +1461,32 @@ static int loonggpu_cs_submit(struct loonggpu_cs_parser *p,
 	trace_loonggpu_cs_ioctl(job);
 	loonggpu_vm_bo_trace_cs(&fpriv->vm, &p->ticket);
 	priority = job->base.s_priority;
-	lg_drm_sched_entity_push_job(&job->base, entity);
-
+	/* Install the access gate while the parser still owns every validated
+	 * reservation and before the scheduler can run the job.  This covers all
+	 * BOs in the submission, not just the VM root; migration/unmap therefore
+	 * cannot observe a resource set with a missing job fence. */
+	loonggpu_job_resources_install(job);
 	ring = to_loonggpu_ring(entity->rq->sched);
 	loonggpu_ring_priority_get(ring, priority);
+	/* Scheduler owns job after push; only parser-owned state follows. */
+	lg_drm_sched_entity_push_job(&job->base, entity);
 
 	ttm_eu_fence_buffer_objects(&p->ticket, &p->validated, p->fence);
+	/* The result/access fence is installed before releasing admission. A
+	 * recovery writer therefore cannot pass the epoch boundary while the
+	 * published job is still absent from the VM root reservation. */
+	loonggpu_admission_read_unlock(p->adev);
+	admission_held = false;
 	loonggpu_mn_unlock(p->mn);
 
 	return 0;
 
-error_abort:
-	dma_fence_put(&job->base.s_fence->finished);
-	job->base.s_fence = NULL;
+error_mn:
+	if (admission_held)
+		loonggpu_admission_read_unlock(p->adev);
 	loonggpu_mn_unlock(p->mn);
+error_cleanup:
+	lg_drm_sched_job_cleanup(&job->base);
 
 error_unlock:
 	loonggpu_job_free(job);
@@ -1260,12 +1504,74 @@ int loonggpu_cs_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	if (!adev->accel_working)
 		return -EBUSY;
 
+	/*
+	 * A fault storm is bounded on purpose: past the threshold the driver
+	 * refuses submissions for a window instead of resetting the device again
+	 * and again.  A refusal is something every client already handles by
+	 * dropping the batch; a hang is what leaves the machine needing a reboot.
+	 */
+	{
+		const unsigned long until =
+			(unsigned long)atomic_long_read(&adev->storm_until);
+
+		if (until) {
+			/*
+			 * Scoped to the client that caused the storm, not to the
+			 * device: the compositor must keep submitting, or a storm in
+			 * one client would freeze the desktop - which is the outcome
+			 * this whole path exists to prevent.
+			 */
+			const struct loonggpu_fpriv *fp = filp->driver_priv;
+			const u32 storm_pasid =
+				(u32)atomic_read(&adev->storm_pasid);
+			const u32 sub_pasid = fp ? fp->vm.pasid : 0;
+
+			if (time_before(jiffies, until) &&
+			    storm_pasid && sub_pasid == storm_pasid) {
+				dev_warn_ratelimited(adev->dev,
+						     "graphics submission refused: fault storm window is still open for pasid %u\n",
+						     storm_pasid);
+				return -EAGAIN;
+			}
+			if (!time_before(jiffies, until)) {
+				atomic_long_set(&adev->storm_until, 0);
+				atomic_set(&adev->storm_count, 0);
+				atomic_set(&adev->storm_pasid, 0);
+			}
+		}
+	}
+
+	/*
+	 * Hold the line while the pipe is quarantined: every submission that
+	 * gets through that window faults at the same address, and each of those
+	 * faults runs the force-completion over every ring, so every fence looks
+	 * signalled, every vmid looks idle, and other clients grab a vmid whose
+	 * work is still executing.  Refusing costs the client one failed
+	 * submission, which it handles by dropping the batch.  Only a device with
+	 * a partitioned pipe reaches this: without a partition the topology check
+	 * fails.
+	 */
+	if (loonggpu_cpipe_topology_valid(adev) &&
+	    loonggpu_cpipe_recovery_pending(adev)) {
+		dev_warn_ratelimited(adev->dev,
+				     "graphics submission refused: the pipe is quarantined and its recovery has not finished\n");
+		return -EAGAIN;
+	}
+
 	parser.adev = adev;
 	parser.filp = filp;
 
 	r = loonggpu_cs_parser_init(&parser, data);
 	if (r) {
-		DRM_ERROR("Failed to initialize parser !\n");
+		/*
+		 * A rejected CS is almost always the client's error, not a driver
+		 * fault.  Print the errno, otherwise a real driver failure
+		 * (-ENOMEM, -EFAULT) is indistinguishable in the log from the
+		 * parser correctly refusing a chunk.
+		 */
+		DRM_ERROR("Failed to initialize parser for %u chunks: %d%s\n",
+			  cs->in.num_chunks, r,
+			  r == -EINVAL ? " (client CS rejected)" : "");
 		goto out;
 	}
 
@@ -1278,6 +1584,17 @@ int loonggpu_cs_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 		goto out;
 
 	r = loonggpu_cs_parser_bos(&parser, data);
+	if (!r) {
+		/*
+		 * The residency set exists now, so this is the first moment the
+		 * admission check can answer truthfully - and it is still before
+		 * anything reaches the ring.
+		 */
+		r = loonggpu_ib_admit(&parser);
+		if (r)
+			DRM_ERROR("IB admission refused (%d): %u chunks\n",
+				  r, parser.nchunks);
+	}
 	if (r) {
 		if (r == -ENOMEM)
 			DRM_ERROR("Not enough memory for command submission!\n");
@@ -1478,15 +1795,16 @@ static int loonggpu_cs_wait_all_fences(struct loonggpu_device *adev,
 			continue;
 
 		r = dma_fence_wait_timeout(fence, true, timeout);
+		/* Read the status while the reference is still held: put() may
+		 * drop the last one and free the fence. */
+		if (r > 0 && fence->error)
+			r = fence->error;
 		dma_fence_put(fence);
 		if (r < 0)
 			return r;
 
 		if (r == 0)
 			break;
-
-		if (fence->error)
-			return fence->error;
 	}
 
 	memset(wait, 0, sizeof(*wait));
@@ -1576,6 +1894,11 @@ int loonggpu_cs_wait_fences_ioctl(struct drm_device *dev, void *data,
 	struct drm_loonggpu_fence *fences_user;
 	struct drm_loonggpu_fence *fences;
 	int r;
+
+	/* A wait for zero fences would otherwise report success (r starts at
+	 * 1 in the wait-all loop) without waiting for anything. */
+	if (fence_count == 0)
+		return -EINVAL;
 
 	/* Get the fences from userspace */
 	fences = kmalloc_array(fence_count, sizeof(struct drm_loonggpu_fence),
