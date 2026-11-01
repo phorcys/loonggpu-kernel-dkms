@@ -95,10 +95,10 @@ static void loonggpu_mn_destroy(struct work_struct *work)
 /**
  * loonggpu_mn_release - callback to notify about mm destruction
  *
- * @mn: our notifier
+ * @mn: this notifier
  * @mm: the mm this callback is about
  *
- * Shedule a work item to lazy destroy our notifier.
+ * Schedule a work item to destroy the notifier from process context.
  */
 static void loonggpu_mn_release(struct mmu_notifier *mn,
 			      struct mm_struct *mm)
@@ -113,7 +113,7 @@ static void loonggpu_mn_release(struct mmu_notifier *mn,
 /**
  * loonggpu_mn_lock - take the write side lock for this notifier
  *
- * @mn: our notifier
+ * @mn: this notifier
  */
 void loonggpu_mn_lock(struct loonggpu_mn *mn)
 {
@@ -124,7 +124,7 @@ void loonggpu_mn_lock(struct loonggpu_mn *mn)
 /**
  * loonggpu_mn_unlock - drop the write side lock for this notifier
  *
- * @mn: our notifier
+ * @mn: this notifier
  */
 void loonggpu_mn_unlock(struct loonggpu_mn *mn)
 {
@@ -135,7 +135,7 @@ void loonggpu_mn_unlock(struct loonggpu_mn *mn)
 /**
  * loonggpu_mn_read_lock - take the read side lock for this notifier
  *
- * @amn: our notifier
+ * @amn: this notifier
  */
 static int loonggpu_mn_read_lock(struct loonggpu_mn *amn, bool blockable)
 {
@@ -154,7 +154,7 @@ static int loonggpu_mn_read_lock(struct loonggpu_mn *amn, bool blockable)
 /**
  * loonggpu_mn_read_unlock - drop the read side lock for this notifier
  *
- * @amn: our notifier
+ * @amn: this notifier
  */
 static void loonggpu_mn_read_unlock(struct loonggpu_mn *amn)
 {
@@ -199,7 +199,7 @@ static void loonggpu_mn_invalidate_node(struct loonggpu_mn_node *node,
 /**
  * loonggpu_mn_invalidate_range_start_gfx - callback to notify about mm change
  *
- * @mn: our notifier
+ * @mn: this notifier
  * @mm: the mm this callback is about
  * @start: start of updated range
  * @end: end of updated range
@@ -219,9 +219,8 @@ static int loonggpu_mn_invalidate_range_start_gfx(struct mmu_notifier *mn,
 	/* notification is exclusive, but interval is inclusive */
 	end -= 1;
 
-	/* TODO we should be able to split locking for interval tree and
-	 * loonggpu_mn_invalidate_node
-	 */
+	/* TODO: the interval-tree lock and loonggpu_mn_invalidate_node()
+	 * could be split. */
 	if (loonggpu_mn_read_lock(amn, blockable))
 		return -EAGAIN;
 
@@ -246,7 +245,7 @@ static int loonggpu_mn_invalidate_range_start_gfx(struct mmu_notifier *mn,
 /**
  * loonggpu_mn_invalidate_range_start_vdd - callback to notify about mm change
  *
- * @mn: our notifier
+ * @mn: this notifier
  * @mm: the mm this callback is about
  * @start: start of updated range
  * @end: end of updated range
@@ -298,7 +297,7 @@ static int loonggpu_mn_invalidate_range_start_vdd(struct mmu_notifier *mn,
 /**
  * loonggpu_mn_invalidate_range_end - callback to notify about mm change
  *
- * @mn: our notifier
+ * @mn: this notifier
  * @mm: the mm this callback is about
  * @start: start of updated range
  * @end: end of updated range
@@ -416,7 +415,7 @@ free_amn:
  * loonggpu_mn_register - register a BO for notifier updates
  *
  * @bo: loonggpu buffer object
- * @addr: userptr addr we should monitor
+ * @addr: userptr address to monitor
  *
  * Registers an MMU notifier for the given BO at the specified address.
  * Returns 0 on success, -ERRNO if anything goes wrong.

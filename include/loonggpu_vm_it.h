@@ -17,6 +17,21 @@ struct loonggpu_bo_va_mapping {
 	struct list_head list;
 	uint64_t offset;
 	uint64_t flags;
+
+	/*
+	 * The submissions that were already in flight when this mapping was
+	 * unmapped.  A page-table clear may not be published before they
+	 * retire: a submission in flight at unmap time can still name this VA,
+	 * and clearing the entry underneath it turns a valid access into a
+	 * protection fault.
+	 *
+	 * The fences are captured from the BO's reservation at unmap time,
+	 * while the BO is still alive, and dropped when the record is freed.
+	 * They are ordering dependencies for the clear job, not a wait in the
+	 * free path.
+	 */
+	unsigned int gate_fence_count;
+	struct dma_fence **gate_fences;
 };
 
 extern void loonggpu_vm_it_insert(struct loonggpu_bo_va_mapping *node,
