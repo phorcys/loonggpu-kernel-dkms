@@ -551,6 +551,18 @@ compile_test() {
             compile_check_conftest "$CODE" "LG_DRM_SCHED_STOP_PRESENT" "" "functions"
         ;;
 
+        drm_sched_start)
+            CODE="
+            #include <drm/gpu_scheduler.h>
+            typeof(drm_sched_start) conftest_drm_sched_start;
+            void conftest_drm_sched_start(struct drm_gpu_scheduler *s, int e) {
+            }"
+
+            # Successful prototype validation means supported. The legacy
+            # 'functions' category deliberately inverts success/failure.
+            compile_check_conftest "$CODE" "LG_DRM_SCHED_START_PRESENT" "" "types"
+        ;;
+
         ttm_bo_populate)
             #
             # Determine if the ttm_bo_populate() function is present.
@@ -3388,4 +3400,3 @@ case "$5" in
         exit 1
     ;;
 esac
-
