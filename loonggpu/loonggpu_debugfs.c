@@ -9,6 +9,54 @@
 #include "loonggpu_helper.h"
 #include "loonggpu_gtt_mgr_helper.h"
 
+/*
+ * Is the per-minor debugfs root there yet?  drm_dev_register() calls the
+ * driver's load hook before it registers the minors, and the minors' debugfs
+ * directories are created by that registration, so a component registered from
+ * inside load has no root to create its files in.
+ */
+static bool loonggpu_debugfs_ready(struct loonggpu_device *adev)
+{
+	return adev->ddev && adev->ddev->primary &&
+	       adev->ddev->primary->debugfs_root;
+}
+
+static void loonggpu_debugfs_create_gpu_reset(struct loonggpu_device *adev);
+
+/**
+ * loonggpu_debugfs_create_pending - create the files whose root now exists
+ *
+ * @adev: device whose components were registered before the root existed
+ *
+ * Called once after drm_dev_register() returned.  Components whose root was
+ * already available when they were registered are skipped, so calling this more
+ * than once is harmless.
+ */
+void loonggpu_debugfs_create_pending(struct loonggpu_device *adev)
+{
+#if defined(CONFIG_DEBUG_FS)
+	unsigned i;
+
+	if (!loonggpu_debugfs_ready(adev))
+		return;
+
+	/* The manual recovery trigger is a write file and cannot ride the
+	 * drm_info_list path below, so it is created here. */
+	loonggpu_debugfs_create_gpu_reset(adev);
+
+	for (i = 0; i < adev->debugfs_count; i++) {
+		if (adev->debugfs[i].created)
+			continue;
+		drm_debugfs_create_files(adev->debugfs[i].files,
+					 adev->debugfs[i].num_files,
+					 adev->ddev->primary->debugfs_root,
+					 adev->ddev->primary);
+		adev->debugfs[i].created = true;
+	}
+#endif
+}
+
+
 /**
  * loonggpu_debugfs_add_files - Add simple debugfs entries
  *
@@ -16,6 +64,9 @@
  * @files:  Array of function callbacks that respond to reads
  * @nfiles: Number of callbacks to register
  *
+ * The component is remembered whether or not the debugfs root exists yet: the
+ * files are created now if it does, and otherwise by
+ * loonggpu_debugfs_create_pending() after drm_dev_register().
  */
 int loonggpu_debugfs_add_files(struct loonggpu_device *adev,
 			     const struct drm_info_list *files,
@@ -33,19 +84,109 @@ int loonggpu_debugfs_add_files(struct loonggpu_device *adev,
 	i = adev->debugfs_count + 1;
 	if (i > LOONGGPU_DEBUGFS_MAX_COMPONENTS) {
 		DRM_ERROR("Reached maximum number of debugfs components.\n");
-		DRM_ERROR("Report so we increase "
-			  "LOONGGPU_DEBUGFS_MAX_COMPONENTS.\n");
-		return -EINVAL;
+		return -ENOSPC;
 	}
 	adev->debugfs[adev->debugfs_count].files = files;
 	adev->debugfs[adev->debugfs_count].num_files = nfiles;
 	adev->debugfs_count = i;
 #if defined(CONFIG_DEBUG_FS)
-	drm_debugfs_create_files(files, nfiles,
-				 adev->ddev->primary->debugfs_root,
-				 adev->ddev->primary);
+	if (loonggpu_debugfs_ready(adev)) {
+		drm_debugfs_create_files(files, nfiles,
+					 adev->ddev->primary->debugfs_root,
+					 adev->ddev->primary);
+		adev->debugfs[adev->debugfs_count - 1].created = true;
+	}
 #endif
 	return 0;
+}
+
+/*
+ * The manual recovery trigger.
+ *
+ * A fault lets the IP blocks choose the reset path, which on this chip is
+ * always the per-pipe one, so the full and soft paths are otherwise
+ * unreachable.  Writing "full" or "soft" sets the path the next recovery is
+ * asked to take and schedules the same work item the fault path uses, so the
+ * trigger can only choose among the paths loonggpu_device_reset() already has;
+ * anything else clears the request.  Reading reports what was requested and
+ * what the last reset recorded.
+ */
+static ssize_t loonggpu_debugfs_gpu_reset_write(struct file *f,
+						const char __user *buf,
+						size_t len, loff_t *off)
+{
+	struct loonggpu_device *adev = file_inode(f)->i_private;
+	char tmp[16];
+
+	if (!adev)
+		return -ENODEV;
+	if (len == 0 || len >= sizeof(tmp))
+		return -EINVAL;
+	if (copy_from_user(tmp, buf, len))
+		return -EFAULT;
+	tmp[len] = '\0';
+
+	if (!strncmp(tmp, "full", 4))
+		adev->reset_force_path = LOONGGPU_RESET_PATH_FULL;
+	else if (!strncmp(tmp, "soft", 4))
+		adev->reset_force_path = LOONGGPU_RESET_PATH_SOFT;
+	else
+		adev->reset_force_path = LOONGGPU_RESET_PATH_NONE;
+
+	if (adev->reset_force_path == LOONGGPU_RESET_PATH_NONE)
+		return len;
+
+	/* Name the device: the trigger is per device, not per module. */
+	pr_info("loonggpu: trigger %s force=%d\n",
+		dev_name(adev->dev), adev->reset_force_path);
+
+	schedule_work(&adev->reset_work);
+	return len;
+}
+
+static int loonggpu_debugfs_gpu_reset_show(struct seq_file *m, void *unused)
+{
+	struct loonggpu_device *adev = m->private;
+
+	if (!adev)
+		return -ENODEV;
+	seq_printf(m, "requested=%d\nlast_path=%d\n",
+		   adev->reset_force_path, adev->reset_proof.path);
+	return 0;
+}
+
+static int loonggpu_debugfs_gpu_reset_open(struct inode *inode,
+					   struct file *file)
+{
+	return single_open(file, loonggpu_debugfs_gpu_reset_show,
+			   inode->i_private);
+}
+
+static const struct file_operations loonggpu_debugfs_gpu_reset_fops = {
+	.owner = THIS_MODULE,
+	.open = loonggpu_debugfs_gpu_reset_open,
+	.read = seq_read,
+	.write = loonggpu_debugfs_gpu_reset_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/**
+ * loonggpu_debugfs_create_gpu_reset - create the manual recovery trigger
+ *
+ * @adev: device to create the file for
+ *
+ * Needs the minor's debugfs root, so it runs after drm_dev_register() (see
+ * loonggpu_debugfs_create_pending); the file is created once.
+ */
+static void loonggpu_debugfs_create_gpu_reset(struct loonggpu_device *adev)
+{
+	if (adev->debugfs_gpu_reset)
+		return;
+	adev->debugfs_gpu_reset =
+		debugfs_create_file("loonggpu_gpu_reset", S_IFREG | S_IRUGO | S_IWUSR,
+				    adev->ddev->primary->debugfs_root, adev,
+				    &loonggpu_debugfs_gpu_reset_fops);
 }
 
 #if defined(CONFIG_DEBUG_FS)
@@ -84,7 +225,7 @@ static ssize_t loonggpu_debugfs_regs_write(struct file *f, const char __user *bu
  * @size: Number of bytes to read
  * @pos:  Offset to seek to
  *
- * This file is used to access configuration data in a somewhat
+ * This file gives access to configuration data in a somewhat
  * stable fashion.  The format is a series of DWORDs with the first
  * indicating which revision it is.  New content is appended to the
  * end so that older software can still read the data.
@@ -258,7 +399,7 @@ static ssize_t loonggpu_debugfs_wave_read(struct file *f, char __user *buf,
  * Bits 20..27:	SH/SA selector
  * Bits 28..35: CU/{WGP+SIMD} selector
  * Bits 36..43: WAVE ID selector
- * Bits 37..44: SIMD ID selector
+ * Bits 44..51: SIMD ID selector
  * Bits 52..59: Thread selector
  * Bits 60..61: Bank selector (VGPR=0,SGPR=1)
  *
@@ -302,6 +443,16 @@ static ssize_t loonggpu_debugfs_gpr_read(struct file *f, char __user *buf,
 	}
 
 	mutex_unlock(&adev->grbm_idx_mutex);
+
+	/* data[] holds 1024 entries and both the offset and the count come
+	 * from userspace.  The callbacks above are given that count and are
+	 * expected to bound their own writes; bound the copy back here. */
+	if (offset >= 1024) {
+		result = 0;
+		goto err;
+	}
+	if (size > (ssize_t)((1024 - offset) * sizeof(*data)))
+		size = (1024 - offset) * sizeof(*data);
 
 	while (size) {
 		uint32_t value;
@@ -370,8 +521,7 @@ static const char *debugfs_regs_names[] = {
 };
 
 /**
- * loonggpu_debugfs_regs_init -	Initialize debugfs entries that provide
- * 								register access.
+ * loonggpu_debugfs_regs_init - initialize the register access files
  *
  * @adev: The device to attach the debugfs entries to
  */
@@ -387,8 +537,8 @@ int loonggpu_debugfs_regs_init(struct loonggpu_device *adev)
 					  adev, debugfs_regs[i]);
 		if (IS_ERR(ent)) {
 			for (j = 0; j < i; j++) {
-				debugfs_remove(adev->debugfs_regs[i]);
-				adev->debugfs_regs[i] = NULL;
+				debugfs_remove(adev->debugfs_regs[j]);
+				adev->debugfs_regs[j] = NULL;
 			}
 			return PTR_ERR(ent);
 		}
@@ -418,16 +568,7 @@ static int loonggpu_debugfs_test_ib(struct seq_file *m, void *data)
 	struct drm_info_node *node = (struct drm_info_node *) m->private;
 	struct drm_device *dev = node->minor->dev;
 	struct loonggpu_device *adev = dev->dev_private;
-	int r = 0, i;
-
-	/* hold on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		struct loonggpu_ring *ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_park(ring);
-	}
+	int r = 0;
 
 	seq_printf(m, "run ib test:\n");
 	r = loonggpu_ib_ring_tests(adev);
@@ -435,15 +576,6 @@ static int loonggpu_debugfs_test_ib(struct seq_file *m, void *data)
 		seq_printf(m, "ib ring tests failed (%d).\n", r);
 	else
 		seq_printf(m, "ib ring tests passed.\n");
-
-	/* go on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		struct loonggpu_ring *ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_unpark(ring);
-	}
 
 	return 0;
 }
@@ -456,15 +588,6 @@ static int loonggpu_debugfs_test_ring(struct seq_file *m, void *data)
 	struct loonggpu_device *adev = dev->dev_private;
 	struct loonggpu_ring *ring;
 	int r = 0, i;
-
-	/* hold on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_park(ring);
-	}
 
 	seq_printf(m, "run ring test:\n");
 
@@ -482,15 +605,6 @@ static int loonggpu_debugfs_test_ring(struct seq_file *m, void *data)
 			seq_printf(m, "%s ring tests passed.\n", ring->name);
 	}
 
-	/* go on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		struct loonggpu_ring *ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_unpark(ring);
-	}
-
 	return 0;
 }
 
@@ -503,15 +617,6 @@ static int loonggpu_debugfs_test_xdma(struct seq_file *m, void *data)
 	struct loonggpu_ring *ring;
 	int r = 0, i;
 
-	/* hold on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_park(ring);
-	}
-
 	seq_printf(m, "run xdma test:\n");
 	for (i = 0; i < adev->xdma.num_instances; i++) {
 		ring = &adev->xdma.instance[i].ring;
@@ -520,15 +625,6 @@ static int loonggpu_debugfs_test_xdma(struct seq_file *m, void *data)
 			seq_printf(m, "%s ring tests failed (%d).\n", ring->name, r);
 		else
 			seq_printf(m, "%s ring tests passed.\n", ring->name);
-	}
-
-	/* go on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		struct loonggpu_ring *ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_unpark(ring);
 	}
 
 	return 0;
@@ -541,16 +637,7 @@ static int loonggpu_debugfs_test_bpipe(struct seq_file *m, void *data)
 	struct drm_device *dev = node->minor->dev;
 	struct loonggpu_device *adev = dev->dev_private;
 	struct loonggpu_ring *ring;
-	int r = 0, i;
-
-	/* hold on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_park(ring);
-	}
+	int r = 0;
 
 	seq_printf(m, "run bpipe test:\n");
 	ring = &adev->bpipe.ring;
@@ -559,15 +646,6 @@ static int loonggpu_debugfs_test_bpipe(struct seq_file *m, void *data)
 		seq_printf(m, "%s ring tests failed (%d).\n", ring->name, r);
 	else
 		seq_printf(m, "%s ring tests passed.\n", ring->name);
-
-	/* go on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		struct loonggpu_ring *ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_unpark(ring);
-	}
 
 	return 0;
 }
@@ -586,15 +664,6 @@ static int loonggpu_debugfs_test_cs(struct seq_file *m, void *data)
 		return 0;
 	}
 
-	/* hold on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_park(ring);
-	}
-
 	seq_printf(m, "run cs test:\n");
 
 	for (i = 0; i < LOONGGPU_MAX_RINGS; ++i) {
@@ -611,15 +680,6 @@ static int loonggpu_debugfs_test_cs(struct seq_file *m, void *data)
 			seq_printf(m, "%s cs tests passed.\n", ring->name);
 	}
 
-	/* go on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		struct loonggpu_ring *ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_unpark(ring);
-	}
-
 	return 0;
 }
 
@@ -628,20 +688,11 @@ static int loonggpu_debugfs_test_gfx_tl_ib(struct seq_file *m, void *data)
 	struct drm_info_node *node = (struct drm_info_node *)m->private;
 	struct drm_device *dev = node->minor->dev;
 	struct loonggpu_device *adev = dev->dev_private;
-	int r = 0, i;
+	int r = 0;
 
 	if (adev->family_type < CHIP_LG210) {
 		seq_printf(m, "Only family_type >= CHIP_LG210 is supported.\n");
 		return 0;
-	}
-
-	/* hold on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		struct loonggpu_ring *ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_park(ring);
 	}
 
 	seq_printf(m, "run gfx two level ib test:\n");
@@ -650,15 +701,6 @@ static int loonggpu_debugfs_test_gfx_tl_ib(struct seq_file *m, void *data)
 		seq_printf(m, "gfx ring two level ib tests failed (%d).\n", r);
 	else
 		seq_printf(m, "gfx ring two level ib test passed, spend time %dms\n", jiffies_to_msecs(msecs_to_jiffies(1000) * 5 - r));
-
-	/* go on the scheduler */
-	for (i = 0; i < LOONGGPU_MAX_RINGS; i++) {
-		struct loonggpu_ring *ring = adev->rings[i];
-
-		if (!lg_ring_sched_thread_avai(ring))
-			continue;
-		lg_ring_sched_thread_unpark(ring);
-	}
 
 	return 0;
 }
@@ -693,6 +735,46 @@ static int loonggpu_debugfs_evict_gtt(struct seq_file *m, void *data)
 	return 0;
 }
 
+/*
+ * The zip meta buffer is diagnostic state, dumped here in text rather than
+ * through an ioctl that would have to write it to a fixed path.
+ */
+static int loonggpu_debugfs_zip_meta(struct seq_file *m, void *data)
+{
+	struct drm_info_node *node = (struct drm_info_node *)m->private;
+	struct drm_device *dev = node->minor->dev;
+	struct loonggpu_device *adev = dev->dev_private;
+	void *vaddr = NULL;
+	const u8 *bytes;
+	u32 i, size;
+	int r;
+
+	if (!adev->zip_meta.robj || !adev->zip_meta.table_size) {
+		seq_printf(m, "no zip meta buffer\n");
+		return 0;
+	}
+
+	r = loonggpu_bo_kmap(adev->zip_meta.robj, &vaddr);
+	if (r || !vaddr) {
+		seq_printf(m, "cannot map zip meta buffer (%d)\n", r);
+		return 0;
+	}
+
+	bytes = vaddr;
+	size = adev->zip_meta.table_size;
+	seq_printf(m, "zip meta: %u bytes\n", size);
+	for (i = 0; i < size; i++) {
+		if (!(i % 16))
+			seq_printf(m, "%08x:", i);
+		seq_printf(m, " %02x", bytes[i]);
+		if ((i % 16) == 15 || i + 1 == size)
+			seq_putc(m, '\n');
+	}
+
+	loonggpu_bo_kunmap(adev->zip_meta.robj);
+	return 0;
+}
+
 static const struct drm_info_list loonggpu_debugfs_list[] = {
 	{"loonggpu_vbios", loonggpu_debugfs_get_vbios_dump},
 	{"loonggpu_test_ib", &loonggpu_debugfs_test_ib},
@@ -703,6 +785,7 @@ static const struct drm_info_list loonggpu_debugfs_list[] = {
 	{"loonggpu_test_gfx_tl_ib", &loonggpu_debugfs_test_gfx_tl_ib},
 	{"loonggpu_evict_vram", &loonggpu_debugfs_evict_vram},
 	{"loonggpu_evict_gtt", &loonggpu_debugfs_evict_gtt},
+	{"loonggpu_zip_meta", &loonggpu_debugfs_zip_meta},
 };
 
 int loonggpu_debugfs_init(struct loonggpu_device *adev)

@@ -25,15 +25,15 @@
 
 #include "loonggpu.h"
 #include "loonggpu_gfx.h"
+#include "loonggpu_cpipe.h"
 #include "loonggpu_shared.h"
 #include <linux/module.h>
 #include <linux/dma-buf.h>
 #include "kcd_ioctl.h"
 
 
-/* Total memory size in system memory and all GPU VRAM. Used to
- * estimate worst case amount of memory to reserve for page tables
- */
+/* Total memory size in system memory and all GPU VRAM; used to estimate the
+ * worst case amount of memory to reserve for page tables. */
 uint64_t loonggpu_lgkcd_total_mem_size;
 
 static bool kcd_initialized;
@@ -69,12 +69,27 @@ void loonggpu_lgkcd_device_probe(struct loonggpu_device *adev)
 	adev->kcd.dev = kgd2kcd_probe(adev);
 }
 
-static void loonggpu_lgkcd_reset_work(struct work_struct *work)
+static void loonggpu_lgkcd_fail_cpipe(struct loonggpu_device *adev)
 {
-	struct loonggpu_device *adev = container_of(work, struct loonggpu_device,
-						  kcd.reset_work);
+	int r, state_r;
 
-	loonggpu_device_gpu_recover(adev, NULL, false);
+	mutex_lock(&adev->lock_reset);
+	adev->in_gpu_reset = 1;
+	state_r = loonggpu_cpipe_recovery_begin(adev,
+					     LOONGGPU_CPIPE_RESET_CPIPE);
+	if (state_r)
+		dev_err(adev->dev, "failed to quarantine CPIPE hang: %d\n",
+			state_r);
+
+	/* Quiesce KCD even if an earlier timeout already marked the CPIPE
+	 * as failed. */
+	r = loonggpu_lgkcd_pre_reset(adev);
+	if (r)
+		dev_err(adev->dev, "failed to quiesce KCD after CPIPE hang: %d\n",
+			r);
+	loonggpu_cpipe_kcd_reset_unsupported(adev);
+	adev->in_gpu_reset = 0;
+	mutex_unlock(&adev->lock_reset);
 }
 
 /**
@@ -111,14 +126,12 @@ void loonggpu_lgkcd_device_init(struct loonggpu_device *adev)
 {
 	int i;
 	int last_valid_bit;
+	int r;
 
 	loonggpu_lgkcd_gpuvm_init_mem_limits();
 
 	if (adev->kcd.dev) {
 		struct kgd2kcd_shared_resources gpu_resources = {
-			.compute_vmid_bitmap =
-				((1 << LOONGGPU_NUM_VMID) - 1) -
-				((1 << adev->vm_manager.first_kcd_vmid) - 1),
 			.num_pipe_per_mec = adev->gfx.mec.num_pipe_per_mec,
 			.num_queue_per_pipe = adev->gfx.mec.num_queue_per_pipe,
 			.gpuvm_size = min(adev->vm_manager.max_pfn
@@ -128,21 +141,36 @@ void loonggpu_lgkcd_device_init(struct loonggpu_device *adev)
 			.sdma_doorbell_idx = adev->doorbell_index.sdma_engine,
 		};
 
-		/* this is going to have a few of the MSBs set that we need to
-		 * clear
-		 */
-		bitmap_complement(gpu_resources.cp_queue_bitmap,
-				  adev->gfx.mec.queue_bitmap,
-				  KGD_MAX_QUEUES);
-
-		/* According to linux/bitmap.h we shouldn't use bitmap_clear if
-		 * nbits is not compile time constant
-		 */
-		last_valid_bit = 1 /* only first MEC can have compute queues */
-				* adev->gfx.mec.num_pipe_per_mec
-				* adev->gfx.mec.num_queue_per_pipe;
-		for (i = last_valid_bit; i < KGD_MAX_QUEUES; ++i)
-			clear_bit(i, gpu_resources.cp_queue_bitmap);
+		if (adev->family_type == CHIP_LG200 ||
+		    adev->family_type == CHIP_LG210) {
+			r = loonggpu_cpipe_init_topology(adev);
+			if (r) {
+				DRM_ERROR("CPIPE ownership disabled: %d\n", r);
+				loonggpu_cpipe_fail(adev);
+				return;
+			}
+			/* Arm the quarantine recovery trigger. */
+			loonggpu_cpipe_recovery_init(adev);
+			if (!loonggpu_cpipe_topology_valid(adev)) {
+				DRM_ERROR("refusing KCD init with invalid CPIPE ownership\n");
+				loonggpu_cpipe_fail(adev);
+				return;
+			}
+			gpu_resources.compute_vmid_bitmap =
+				adev->gfx.mec.cpipe.kcd_vmid_bitmap;
+			bitmap_copy(gpu_resources.cp_queue_bitmap,
+				    adev->gfx.mec.cpipe.kcd_queue_bitmap,
+				    KGD_MAX_QUEUES);
+		} else {
+			gpu_resources.compute_vmid_bitmap =
+				((1 << LOONGGPU_NUM_VMID) - 1) -
+				((1 << adev->vm_manager.first_kcd_vmid) - 1);
+			bitmap_fill(gpu_resources.cp_queue_bitmap, KGD_MAX_QUEUES);
+			last_valid_bit = adev->gfx.mec.num_pipe_per_mec *
+					 adev->gfx.mec.num_queue_per_pipe;
+			for (i = last_valid_bit; i < KGD_MAX_QUEUES; ++i)
+				clear_bit(i, gpu_resources.cp_queue_bitmap);
+		}
 
 		loonggpu_doorbell_get_kcd_info(adev,
 				&gpu_resources.doorbell_physical_address,
@@ -154,10 +182,16 @@ void loonggpu_lgkcd_device_init(struct loonggpu_device *adev)
 
 		adev->kcd.init_complete = kgd2kcd_device_init(adev->kcd.dev,
 							&gpu_resources);
+		if (adev->family_type == CHIP_LG200 ||
+		    adev->family_type == CHIP_LG210) {
+			if (!adev->kcd.init_complete ||
+			    loonggpu_cpipe_set_state(adev,
+				LOONGGPU_CPIPE_OWNERSHIP_READY,
+				LOONGGPU_CPIPE_KCD_ONLY))
+				loonggpu_cpipe_fail(adev);
+		}
 
 		loonggpu_lgkcd_total_mem_size += adev->gmc.real_vram_size;
-
-		INIT_WORK(&adev->kcd.reset_work, loonggpu_lgkcd_reset_work);
 	}
 }
 
@@ -165,6 +199,9 @@ void loonggpu_lgkcd_device_fini_sw(struct loonggpu_device *adev)
 {
 	if (adev->kcd.dev) {
 		kgd2kcd_device_exit(adev->kcd.dev);
+		/* Stop the quarantine recovery trigger before the device
+		 * goes away. */
+		loonggpu_cpipe_recovery_fini(adev);
 		adev->kcd.dev = NULL;
 		loonggpu_lgkcd_total_mem_size -= adev->gmc.real_vram_size;
 	}
@@ -197,8 +234,18 @@ int loonggpu_lgkcd_pre_reset(struct loonggpu_device *adev)
 {
 	int r = 0;
 
-	if (adev->kcd.dev)
+	if (adev->kcd.dev) {
 		r = kgd2kcd_pre_reset(adev->kcd.dev);
+		/*
+		 * Whenever kgd2kcd_pre_reset() actually ran (the kgd2kcd side
+		 * is a no-op without init_complete, and so is the kcd_locked++
+		 * inside it), the release side must run exactly once.  Mark it
+		 * pending here; every reset path releases through
+		 * loonggpu_lgkcd_post_reset_if_pending().
+		 */
+		if (!r && adev->kcd.init_complete)
+			WRITE_ONCE(adev->kcd.post_reset_pending, true);
+	}
 
 	return r;
 }
@@ -213,9 +260,22 @@ int loonggpu_lgkcd_post_reset(struct loonggpu_device *adev)
 	return r;
 }
 
+int loonggpu_lgkcd_post_reset_if_pending(struct loonggpu_device *adev)
+{
+	if (!READ_ONCE(adev->kcd.post_reset_pending))
+		return 0;
+
+	WRITE_ONCE(adev->kcd.post_reset_pending, false);
+	return loonggpu_lgkcd_post_reset(adev);
+}
+
 void loonggpu_lgkcd_gpu_reset(struct loonggpu_device *adev)
 {
-	loonggpu_device_gpu_recover(adev, NULL, false);
+	if (adev->family_type == CHIP_LG200 ||
+	    adev->family_type == CHIP_LG210)
+		loonggpu_lgkcd_fail_cpipe(adev);
+	else
+		loonggpu_device_gpu_recover(adev, NULL, false);
 }
 
 int loonggpu_lgkcd_alloc_gtt_mem(struct loonggpu_device *adev, size_t size,
@@ -442,6 +502,10 @@ void loonggpu_lgkcd_set_compute_idle(struct loonggpu_device *adev, bool idle)
 
 bool loonggpu_lgkcd_is_kcd_vmid(struct loonggpu_device *adev, u32 vmid)
 {
+	if (adev->family_type == CHIP_LG200 ||
+	    adev->family_type == CHIP_LG210)
+		return adev->kcd.dev && loonggpu_cpipe_is_kcd_vmid(adev, vmid);
+
 	if (adev->kcd.dev)
 		return vmid >= adev->vm_manager.first_kcd_vmid;
 
@@ -452,12 +516,29 @@ int loonggpu_lgkcd_flush_gpu_tlb_pasid(struct loonggpu_device *adev,
 				      uint16_t pasid,
 				      enum TLB_FLUSH_TYPE flush_type)
 {
+	u32 vmid;
+	int r;
+
 	mb();
-	/* TODO */
-	loonggpu_gmc_flush_gpu_tlb(adev, 4);
-	loonggpu_gmc_flush_gpu_tlb(adev, 5);
-	loonggpu_gmc_flush_gpu_tlb(adev, 6);
-	loonggpu_gmc_flush_gpu_tlb(adev, 7);
+	if (adev->family_type == CHIP_LG200 ||
+	    adev->family_type == CHIP_LG210) {
+		if (!loonggpu_cpipe_pasid_owned(adev, pasid,
+						 LOONGGPU_CPIPE_OWNER_KCD))
+			return -ENOENT;
+		for (vmid = 0; vmid < LOONGGPU_LG2XX_NUM_HW_VMIDS; ++vmid) {
+			if (!loonggpu_cpipe_is_kcd_vmid(adev, vmid))
+				continue;
+			r = loonggpu_gmc_flush_gpu_tlb(adev, vmid);
+			if (r)
+				return r;
+		}
+	} else {
+		for (vmid = 4; vmid <= 7; ++vmid) {
+			r = loonggpu_gmc_flush_gpu_tlb(adev, vmid);
+			if (r)
+				return r;
+		}
+	}
 	return 0;
 }
 

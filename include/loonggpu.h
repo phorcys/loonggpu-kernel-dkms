@@ -4,6 +4,7 @@
 #include "conftest.h"
 #include <linux/atomic.h>
 #include <linux/wait.h>
+#include <linux/rwsem.h>
 #include <linux/list.h>
 #include <linux/kref.h>
 #include <linux/rbtree.h>
@@ -41,6 +42,8 @@
 #include "loonggpu_ttm.h"
 #include "loonggpu_sync.h"
 #include "loonggpu_ring.h"
+#include "loonggpu_domain.h"
+#include "loonggpu_cpipe.h"
 #include "loonggpu_vm.h"
 #include "loonggpu_mn.h"
 #include "loonggpu_gmc.h"
@@ -81,7 +84,43 @@ extern int loonggpu_vm_fragment_size;
 extern int loonggpu_vm_fault_stop;
 extern int loonggpu_vm_debug;
 extern int loonggpu_vm_update_mode;
+extern bool loonggpu_vmid_trace;
+extern bool loonggpu_vm_trace_pte;
+/* Out-of-band host-command TLB invalidate per submission; off by default
+ * because it races in-flight work on a recycled VMID. */
+extern int loonggpu_host_tlb_flush;
+/* What recovery does with a ring whose domain the reset did not prove stopped:
+ * 0 retires it, 1 escalates once to a full reset and then latches, 2 latches.
+ * See include/loonggpu_domain.h. */
+extern unsigned int loonggpu_domain_stop_policy;
+extern int loonggpu_fault_class_legacy;
+extern int loonggpu_fault_addr0_lenient;
+extern int loonggpu_fault_flush_all;
+extern int loonggpu_vm_skip_clear_freed;
+/* Stale-fault policy: see DOC: fault_stale_lenient in loonggpu_drv.c. */
+extern int loonggpu_fault_stale_lenient;
+extern int loonggpu_fault_stale_window_ms;
+extern int loonggpu_fault_stale_max;
+extern int loonggpu_fault_stale_need_idle;
+bool loonggpu_vm_fault_recently_cleared(struct loonggpu_device *adev, u64 addr,
+					u32 pasid);
+/*
+ * The per-VM cleared window (vm->clear_win_*) is the second, log-independent
+ * piece of evidence: one big clear (Mesa drops a whole arena at once) followed
+ * by a burst of unrelated maps must not lose it.  O(1) and safe in IRQ.
+ */
+bool loonggpu_vm_clear_window_hit(struct loonggpu_device *adev, u32 pasid,
+				  u64 addr);
+/* The unmapped floor at the bottom of the GPU address space, in KiB.  1024 is
+ * the client-VM floor; 0 lets a diagnostic map VA 0 (see loonggpu_drv.c). */
+extern unsigned loonggpu_va_reserved_kb;
+
+static inline u64 loonggpu_va_floor(void)
+{
+	return (u64)READ_ONCE(loonggpu_va_reserved_kb) << 10;
+}
 extern int loonggpu_sched_jobs;
+
 extern int loonggpu_sched_hw_submission;
 extern int loonggpu_vram_page_split;
 extern int loonggpu_job_hang_limit;
@@ -118,6 +157,11 @@ static const bool __maybe_unused no_system_mem_limit;
 #define LOONGGPU_FENCE_JIFFIES_TIMEOUT		(HZ / 2)
 /* LOONGGPU_IB_POOL_SIZE must be a power of 2 */
 #define LOONGGPU_IB_POOL_SIZE			16
+/*
+ * The reset control test's own block.  Big enough for the largest IB any
+ * per-ring test builds (the bpipe test's display capture plus its commands).
+ */
+#define LOONGGPU_IB_TEST_SIZE			(16 * 1024)
 #define LOONGGPU_DEBUGFS_MAX_COMPONENTS		32
 #define LOONGGPUFB_CONN_LIMIT			4
 #define LOONGGPU_BIOS_NUM_SCRATCH			16
@@ -322,6 +366,10 @@ int loonggpu_gem_object_open(struct drm_gem_object *obj,
 				struct drm_file *file_priv);
 void loonggpu_gem_object_close(struct drm_gem_object *obj,
 				struct drm_file *file_priv);
+/* Explicit VM mapping references for asynchronous owners. These never need a
+ * drm_file; the owner must separately retain its BO and VM/fpriv lifetime. */
+int loonggpu_gem_vm_open(struct loonggpu_vm *vm, struct loonggpu_bo *bo);
+void loonggpu_gem_vm_close(struct loonggpu_vm *vm, struct loonggpu_bo *bo);
 unsigned long loonggpu_gem_timeout(uint64_t timeout_ns);
 struct sg_table *loonggpu_gem_prime_get_sg_table(struct drm_gem_object *obj);
 struct drm_gem_object *
@@ -339,27 +387,24 @@ void loonggpu_gem_prime_vunmap(struct drm_gem_object *obj, void *vaddr);
 int loonggpu_gem_prime_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma);
 
 /* sub-allocation manager, it has to be protected by another lock.
- * By conception this is an helper for other part of the driver
- * like the indirect buffer or semaphore, which both have their
- * locking.
+ * This is a helper for other parts of the driver, like the indirect buffer
+ * or semaphore, which bring their own locking.
  *
- * Principe is simple, we keep a list of sub allocation in offset
- * order (first entry has offset == 0, last entry has the highest
- * offset).
+ * The manager keeps a list of sub allocations in offset order (the first
+ * entry has offset == 0, the last entry has the highest offset).
  *
- * When allocating new object we first check if there is room at
- * the end total_size - (last_object_offset + last_object_size) >=
- * alloc_size. If so we allocate new object there.
+ * Allocating a new object first checks for room at the end:
+ * total_size - (last_object_offset + last_object_size) >= alloc_size.  If
+ * there is room, the new object goes there.
  *
- * When there is not enough room at the end, we start waiting for
- * each sub object until we reach object_offset+object_size >=
- * alloc_size, this object then become the sub object we return.
+ * When there is not enough room at the end, the manager waits for each sub
+ * object until object_offset + object_size >= alloc_size; that object then
+ * becomes the sub object returned.
  *
- * Alignment can't be bigger than page size.
+ * Alignment cannot be bigger than the page size.
  *
- * Hole are not considered for allocation to keep things simple.
- * Assumption is that there won't be hole (all object on same
- * alignment).
+ * Holes are not considered for allocation, and are assumed not to exist
+ * (all objects on the same alignment).
  */
 
 #define LOONGGPU_SA_NUM_FENCE_LISTS	32
@@ -680,12 +725,35 @@ struct loonggpu_flip_work {
  * CP & rings.
  */
 
+/* Bounded diagnostic carve-out of a client IB.  Sized so the capture is an
+ * inline copy: no allocation, so a diagnostics failure can never fail a submit
+ * that is otherwise legal. */
+#define LOONGGPU_IB_SNAPSHOT_HEAD	32
+#define LOONGGPU_IB_SNAPSHOT_TAIL	16
+
 struct loonggpu_ib {
 	struct loonggpu_sa_bo		*sa_bo;
 	uint32_t			length_dw;
 	uint64_t			gpu_addr;
+	/* CPU address of a *kernel* IB (one the driver built in an SA buffer).
+	 * Never a mapping of a userspace BO: that mapping can be moved or unmapped
+	 * before the submit ledger runs, so the ledger reads the snapshot below. */
 	uint32_t			*ptr;
 	uint32_t			flags;
+	/* True when gpu_addr is a client VA inside a userspace BO: the buffer still
+	 * has to be admitted against the submission's residency set once that set
+	 * exists - see loonggpu_ib_admit(). */
+	bool				client_owned;
+
+	/* Immutable snapshot of a client IB's first and last dwords, copied while
+	 * the parser still held the BO reservations.  snapshot_valid == false means
+	 * the capture was impossible (no mapping, no CPU access, or nothing to
+	 * copy); consumers then report "unavailable" and dereference nothing. */
+	bool				snapshot_valid;
+	uint32_t			snapshot_head_len;
+	uint32_t			snapshot_tail_len;
+	uint32_t			snapshot_head[LOONGGPU_IB_SNAPSHOT_HEAD];
+	uint32_t			snapshot_tail[LOONGGPU_IB_SNAPSHOT_TAIL];
 };
 
 extern const struct drm_sched_backend_ops loonggpu_sched_ops;
@@ -717,9 +785,58 @@ int loonggpu_queue_mgr_map(struct loonggpu_device *adev,
  * context related structures
  */
 
+/*
+ * One entry of a context's completion history.
+ *
+ * Two fences, because there are two different questions:
+ *
+ *   result  did the submission succeed?  Signalled by both the clean and the
+ *           forced completion path, and what LOONGGPU_WAIT_CS reports.  Its
+ *           error is an execution result, not a memory-safety statement.
+ *   access  may the memory this submission named be reassigned?  Signalled
+ *           only by a clean hardware completion, so a timeout, a reset or an
+ *           aborted submit leaves it unsignalled forever.  It is also what
+ *           gates every BO of the submission through its reservation, so the
+ *           kernel-side lifetime answer and the userspace answer are the same
+ *           fact instead of two guesses.
+ *
+ * epoch is the reset epoch the submission was admitted in.  It does not gate
+ * retirement - a clean completion is a fact about the engine, and a reset
+ * cannot resurrect an access - but a caller that reads GPU output needs to
+ * know the data belongs to an older device state.
+ */
+struct loonggpu_ctx_fence {
+	struct dma_fence	*result;
+	struct dma_fence	*access;
+	u64			epoch;
+};
+
 struct loonggpu_ctx_ring {
 	uint64_t		sequence;
-	struct dma_fence	**fences;
+	/* Conservative sticky boundary for failed results evicted from the
+	 * bounded WAIT_CS history.  Never report an old post-failure seq as
+	 * success merely because its fence pointer was recycled. */
+	uint64_t		first_evicted_failure;
+	int			evicted_error;
+	/* Sticky watermarks for the retirement query, advanced when an entry
+	 * leaves the bounded history: below retired_upto every evicted sequence
+	 * completed cleanly, at or above first_evicted_unretired at least one
+	 * did not drain.  The dirty watermark is checked first, so a later clean
+	 * eviction cannot vouch for an earlier dirty one.
+	 *
+	 * first_evicted_unretired records entries whose drain was never proven
+	 * *and* whose completion was not merely late: a 500 ms fallback-timer
+	 * completion is not a drain proof either, but it stays eligible for the
+	 * confirmation inference below, so it must not raise this watermark. */
+	uint64_t		retired_upto;
+	uint64_t		first_evicted_unretired;
+	/* Confirmation watermark, in-window: the largest sequence at or below
+	 * which a completion was *observed* in the current reset epoch.  A ring
+	 * executes in order, so observing sequence M drain proves every earlier
+	 * sequence drained, including the ones whose end-of-pipe interrupt was
+	 * lost.  Monotone while the epoch holds; advanced only by the query. */
+	uint64_t		clean_upto;
+	struct loonggpu_ctx_fence *fences;
 	struct drm_sched_entity	entity;
 };
 
@@ -728,10 +845,11 @@ struct loonggpu_ctx {
 	struct loonggpu_device    *adev;
 	struct loonggpu_queue_mgr queue_mgr;
 	unsigned		reset_counter;
+	u64			reset_epoch;
 	unsigned        reset_counter_query;
 	uint32_t		vram_lost_counter;
 	spinlock_t		ring_lock;
-	struct dma_fence	**fences;
+	struct loonggpu_ctx_fence *fences;
 	struct loonggpu_ctx_ring	rings[LOONGGPU_MAX_RINGS];
 	bool			preamble_presented;
 	enum drm_sched_priority init_priority;
@@ -750,15 +868,44 @@ struct loonggpu_ctx_mgr {
 struct loonggpu_ctx *loonggpu_ctx_get(struct loonggpu_fpriv *fpriv, uint32_t id);
 int loonggpu_ctx_put(struct loonggpu_ctx *ctx);
 
+/* Kernel-side form of struct drm_loonggpu_fence_status_out. */
+struct loonggpu_fence_status {
+	u32	flags;
+	int	error;
+	u64	seq_epoch;
+	u64	current_epoch;
+	u64	confirmed;
+};
+
+/*
+ * Register one submission in the per-(context, ring) completion history.
+ *
+ * @access may be NULL for a producer that has no retirement fence; the entry
+ * then never reports RETIRED, which is the safe direction.  Both fences are
+ * referenced here, so the caller keeps its own references.
+ */
 int loonggpu_ctx_add_fence(struct loonggpu_ctx *ctx, struct loonggpu_ring *ring,
-			      struct dma_fence *fence, uint64_t *seq);
+			   struct dma_fence *result, struct dma_fence *access,
+			   uint64_t *seq);
 struct dma_fence *loonggpu_ctx_get_fence(struct loonggpu_ctx *ctx,
 				   struct loonggpu_ring *ring, uint64_t seq);
+/* Retirement query.  Never blocks. */
+int loonggpu_ctx_fence_status(struct loonggpu_ctx *ctx,
+			      struct loonggpu_ring *ring, uint64_t seq,
+			      struct loonggpu_fence_status *out);
+int loonggpu_fence_status_ioctl(struct drm_device *dev, void *data,
+				struct drm_file *filp);
 void loonggpu_ctx_priority_override(struct loonggpu_ctx *ctx,
 				  enum drm_sched_priority priority);
 
 int loonggpu_ctx_ioctl(struct drm_device *dev, void *data,
-		     struct drm_file *filp);
+			struct drm_file *filp);
+int loonggpu_ctx_state3_ioctl(struct drm_device *dev, void *data,
+			      struct drm_file *filp);
+/* Mark every context of one PASID guilty so its later submissions are refused
+ * instead of faulting again; returns how many were marked. */
+unsigned int loonggpu_kill_pasid_contexts(struct loonggpu_device *adev,
+					  u32 pasid);
 
 int loonggpu_ctx_wait_prev_fence(struct loonggpu_ctx *ctx, unsigned ring_id);
 
@@ -773,13 +920,57 @@ void loonggpu_ctx_mgr_fini(struct loonggpu_ctx_mgr *mgr);
  */
 
 struct loonggpu_fpriv {
+	struct kref lifetime;
+	struct work_struct release_work;
+	struct loonggpu_device *adev;
+	void *owner_cookie; /* immutable identity; never dereferenced */
 	struct loonggpu_vm	vm;
 	struct loonggpu_bo_va	*prt_va;
 	struct loonggpu_bo_va	*csa_va;
 	struct mutex		bo_list_lock;
 	struct idr		bo_list_handles;
 	struct loonggpu_ctx_mgr	ctx_mgr;
+
+	/*
+	 * CPIPE user-mode compute queues owned by this file.  Protected by
+	 * userq_lock; torn down in loonggpu_drm_userq_fini().
+	 */
+	struct mutex		userq_lock;
+	struct list_head	userq_queues;
+	u32			userq_count;
+	/* CREATE owns this slot while maintenance and firmware mapping are
+	 * prepared; VMID release must not race that transaction. */
+	bool			userq_creating;
+	/* A maintenance timeout leaves firmware ownership unknown. The file is
+	 * quarantined until VM teardown retires the retained fence. */
+	bool			userq_retained;
+	/*
+	 * Per-client stall observation.  These queues have no completion IRQ, so
+	 * the delayed work watches the queue's own index block.  The UAPI defines
+	 * that layout: the write index sits at
+	 * queue_va - LOONGGPU_USERQ_INDEX_SIZE, the read index 8 bytes after it -
+	 * and the kernel can read it because lg_userq_pin_ring() pins the ring
+	 * BO, whose offset 0 is that index block.  The observer only logs: a
+	 * wrong reading must not be able to reset a healthy device.
+	 */
+	struct delayed_work	userq_stall_work;
+	bool			userq_stall_armed;
+	/* Set when the observer is armed (the DOORBELL path has adev in scope);
+	 * the work itself runs without one. */
+	struct loonggpu_device	*userq_stall_adev;
+	/*
+	 * Queue ids handed to this file.  Queue ids are namespaced by PASID,
+	 * so this bitmap is per-file rather than per-device: two clients can
+	 * each use slot 0 without colliding, exactly as the KCD per-process
+	 * slot bitmap allows.  Sized by the KGD queue ceiling because
+	 * LOONGGPU_MAX_COMPUTE_QUEUES (which aliases it) is declared later in
+	 * this header.
+	 */
+	DECLARE_BITMAP(userq_slot_bitmap, KGD_MAX_QUEUES);
 };
+
+void loonggpu_fpriv_get(struct loonggpu_fpriv *fpriv);
+void loonggpu_fpriv_put(struct loonggpu_fpriv *fpriv);
 
 struct loonggpu_rlc_funcs {
 	void (*enter_safe_mode)(struct loonggpu_device *adev);
@@ -834,6 +1025,69 @@ struct loonggpu_rlc {
 };
 
 #define LOONGGPU_MAX_COMPUTE_QUEUES KGD_MAX_QUEUES
+#define LOONGGPU_LG2XX_NUM_HW_VMIDS 8
+
+/*
+ * One object retained because its teardown could not be shown to complete.
+ * Such an object may not be freed while the firmware could still be reading
+ * it, so it is counted, named and bounded instead of leaking silently.  The
+ * bookkeeping is deliberately not a reclaim path: without hardware evidence
+ * that the queue/VM is quiescent, keeping it is the only safe choice.
+ */
+struct loonggpu_retired_resource {
+	u32		pasid;
+	u32		reason;
+	u64		recovery_gen;
+	unsigned long	stamp;
+};
+
+#define LOONGGPU_MAX_RETIRED_RESOURCES 32
+
+struct loonggpu_cpipe {
+	/* Admission accounting; HWS does not yet consume bits as HQD selectors. */
+	DECLARE_BITMAP(valid_queue_bitmap, LOONGGPU_MAX_COMPUTE_QUEUES);
+	DECLARE_BITMAP(drm_queue_bitmap, LOONGGPU_MAX_COMPUTE_QUEUES);
+	DECLARE_BITMAP(kcd_queue_bitmap, LOONGGPU_MAX_COMPUTE_QUEUES);
+	u32 valid_vmid_bitmap;
+	u32 drm_vmid_bitmap;
+	u32 kcd_vmid_bitmap;
+	enum loonggpu_cpipe_owner hiq_owner;
+	enum loonggpu_cpipe_state state;
+	enum loonggpu_cpipe_reset_domain reset_domain;
+	struct mutex control_lock;
+	spinlock_t state_lock;
+	bool partition_initialized;
+	bool resources_quarantined;
+	/*
+	 * Admission that was in force when the current recovery began, so a
+	 * successful recovery restores what the machine actually had instead
+	 * of granting DRM compute admission that was never requested.
+	 */
+	bool pre_reset_shared;
+
+	/*
+	 * VMIDs taken by the DRM compute frontend.  VMIDs are a genuinely
+	 * global resource (a VMID names a page-table context), so unlike
+	 * queue ids they really are partitioned and this map prevents double
+	 * allocation.
+	 */
+	u32 drm_used_vmid_bitmap;
+	/* Unresolvable-fault burst detection. */
+	unsigned int unresolved_faults;
+	unsigned long last_unresolved_fault;
+	/* Quarantine recovery trigger. */
+	struct delayed_work recovery_work;
+	/* Atomic admission to the single recovery coordinator work item. */
+	atomic_t recovery_work_armed;
+	atomic_t recovery_work_running;
+	atomic_t recovery_shutdown;
+
+	/* Retired-on-timeout resources.  See loonggpu_retired_resource. */
+	struct mutex retired_lock;
+	unsigned int retired_count;
+	u64 recovery_gen;
+	struct loonggpu_retired_resource retired[LOONGGPU_MAX_RETIRED_RESOURCES];
+};
 
 struct loonggpu_mec {
 	struct loonggpu_bo		*hpd_eop_obj;
@@ -845,8 +1099,7 @@ struct loonggpu_mec {
 	u32 			num_queue_per_pipe;
 	void			*mqd_backup[LOONGGPU_MAX_COMPUTE_RINGS + 1];
 
-	/* These are the resources for which loonggpu takes ownership */
-	DECLARE_BITMAP(queue_bitmap, LOONGGPU_MAX_COMPUTE_QUEUES);
+	struct loonggpu_cpipe cpipe;
 };
 
 /*
@@ -964,6 +1217,9 @@ struct loonggpu_gfx {
 	uint32_t			cp_fw_version;
 	uint32_t			cp_feature_version;
 	struct loonggpu_ring		gfx_ring[LOONGGPU_MAX_GFX_RINGS];
+	/* Scheduler-owned path for VMID/PASID maintenance. */
+	struct drm_sched_entity		maintenance_entity;
+	bool				maintenance_entity_ready;
 	unsigned			num_gfx_rings;
 	struct loonggpu_irq_src		eop_irq;
 
@@ -978,16 +1234,25 @@ struct loonggpu_gfx {
 	bool                            in_suspend;
 };
 
+int loonggpu_ib_admit(struct loonggpu_cs_parser *parser);
+int loonggpu_ib_validate(struct loonggpu_vm *vm, struct loonggpu_cs_parser *parser,
+			 const struct drm_loonggpu_cs_chunk_ib *chunk_ib);
 int loonggpu_ib_get(struct loonggpu_device *adev, struct loonggpu_vm *vm,
 		  unsigned size, struct loonggpu_ib *ib);
+void loonggpu_ib_snapshot(struct loonggpu_vm *vm, struct loonggpu_ib *ib);
 void loonggpu_ib_free(struct loonggpu_device *adev, struct loonggpu_ib *ib,
 		    struct dma_fence *f);
 int loonggpu_ib_schedule(struct loonggpu_ring *ring, unsigned num_ibs,
 		       struct loonggpu_ib *ibs, struct loonggpu_job *job,
 		       struct dma_fence **f);
+void loonggpu_ib_map_user(struct loonggpu_vm *vm, struct loonggpu_ib *ib);
 int loonggpu_ib_pool_init(struct loonggpu_device *adev);
 void loonggpu_ib_pool_fini(struct loonggpu_device *adev);
 int loonggpu_ib_ring_tests(struct loonggpu_device *adev);
+unsigned loonggpu_ib_pool_retire_epoch(struct loonggpu_device *adev,
+				       unsigned *unsignaled);
+int loonggpu_ib_get_for_test(struct loonggpu_device *adev, unsigned size,
+			     struct loonggpu_ib *ib);
 
 /*
  * CS.
@@ -1324,6 +1589,25 @@ enum loonggpu_hw_ip_block_type {
 #define HWIP_MAX_INSTANCE	6
 
 #define LOONGGPU_RESET_MAGIC_NUM 64
+/* The three separate facts one recovery attempt produces. */
+struct loonggpu_reset_proof {
+	/* The admission epoch sampled before anything was changed; only work
+	 * admitted at or before it belongs to this attempt. */
+	u64			epoch;
+	/* Which reset path actually ran (include/loonggpu_domain.h). */
+	enum loonggpu_reset_path path;
+	/* What the reset call itself acknowledged, and what that path is defined to
+	 * have stopped.  Equal only because a successful call is the whole of the
+	 * evidence this driver has; a soft reset acks and still stops nothing
+	 * provable, which is why they are two fields. */
+	unsigned		acked_mask;
+	unsigned		stopped_mask;
+	/* The known-good control test the gate runs afterwards. */
+	bool			control_ok;
+	/* Set when a domain a ring needed was not covered by the path that ran. */
+	unsigned		unproven_mask;
+};
+
 struct loonggpu_device {
 	struct device			*dev;
 	struct drm_device		*ddev;
@@ -1337,6 +1621,8 @@ struct loonggpu_device {
 	uint32_t			family;
 	unsigned long			flags;
 	int				usec_timeout;
+	atomic_t			cmd_port_busy;
+	wait_queue_head_t		cmd_port_wait;
 	const struct loonggpu_asic_funcs	*asic_funcs;
 	bool				shutdown;
 	bool				need_dma32;
@@ -1348,6 +1634,9 @@ struct loonggpu_device {
 	unsigned			debugfs_count;
 #if defined(CONFIG_DEBUG_FS)
 	struct dentry			*debugfs_regs[LOONGGPU_DEBUGFS_MAX_COMPONENTS];
+	/* The manual recovery trigger: a write here asks for one reset and says
+	 * which path it should take. */
+	struct dentry			*debugfs_gpu_reset;
 #endif
 	struct mutex			srbm_mutex;
 	/* GRBM index mutex. Protects concurrent access to GRBM index */
@@ -1397,6 +1686,264 @@ struct loonggpu_device {
 	struct loonggpu_gart		gart;
 	struct loonggpu_zip_meta	zip_meta;
 	dma_addr_t			dummy_page_addr;
+	/*
+	 * Diagnostic: the last page-table update job handed to the hardware, so an
+	 * MMU fault can be tied to the VA range being changed (map or unmap) and
+	 * to who asked for it.
+	 */
+	struct {
+		u64	start_va;
+		u64	end_va;
+		u64	ts_ns;
+		u32	vmid;
+		u32	pasid;
+		int	pid;
+		char	comm[16];
+		bool	is_map;
+		/*
+		 * The call site that asked for this update, printed with %pS.
+		 * The VA range alone cannot say why a range was taken away, and
+		 * the difference decides which layer to fix: a clear from
+		 * loonggpu_vm_clear_freed() runs when the last reference to a BO
+		 * goes away, loonggpu_vm_handle_moved() clears a BO that moved
+		 * under a client, and loonggpu_gem_va_ioctl() clears exactly what
+		 * the client asked to unmap.
+		 */
+		void	*caller;
+		/*
+		 * The acknowledged-flush generation this job's PTE write was
+		 * handed to (see loonggpu_vm_tlb_flush()).  With the flush fence
+		 * on, the fence this job returns is not the job's own fence but
+		 * one that only signals after a synchronous host-side FLUSH_ALL
+		 * has run, so comparing this value with adev->tlb_flushed_seq at
+		 * fault time answers "was the translation torn down under a
+		 * walk".
+		 */
+		u64	tlb_seq;
+	} last_pte_job;
+	/*
+	 * The last few page-table updates with their VA ranges, so a fault can
+	 * be placed in the history of that address instead of only after the
+	 * fact: which updates covered the faulting VA, in which direction, and
+	 * from which call site.
+	 *
+	 * Slots are claimed with an atomic increment and written afterwards, so
+	 * two clients updating at the same time can at worst lose one entry of a
+	 * diagnostic - a better trade than a spinlock on the page-table submit
+	 * path, where the clearing latency matters.
+	 *
+	 * The log is the evidence for dropping a stale fault (DOC:
+	 * fault_stale_lenient), so it has to cover more than a few milliseconds
+	 * of a busy test: at roughly 2300 updates per second, 2048 entries are
+	 * about 0.9 s of history.
+	 */
+	struct {
+		u64	start_va;
+		u64	end_va;
+		u64	ts_ns;
+		u32	vmid;
+		u32	pasid;
+		int	pid;
+		bool	is_map;
+		void	*caller;
+		char	comm[16];
+		u64	tlb_seq;	/* see last_pte_job.tlb_seq */
+		/*
+		 * Whether *this* entry's own invalidation has been
+		 * acknowledged.  adev->tlb_flushed_seq is a maximum over
+		 * generations, not a completion prefix: the flush work runs on the
+		 * shared workqueue, so a later generation can complete first and
+		 * lift the maximum above an entry whose own FLUSH_ALL has not run
+		 * yet.  Comparing the maximum with tlb_seq therefore answers "some
+		 * flush at or after this generation completed", which is a weaker
+		 * question than the one the fault dump asks.  This flag is the
+		 * exact answer: set by the very fence that covered this update, on
+		 * the worker that ran its FLUSH_ALL.
+		 */
+		bool	flush_acked;
+		/*
+		 * The VM whose tables this update belongs to.  The job's own
+		 * pasid is 0 (page-table jobs run under the kernel's vmid), so
+		 * without this a fault could "match" a clear that another
+		 * client's VM issued in the same VA band - every client maps its
+		 * arena at 0x100000000 - and a stale-fault drop would then be
+		 * based on the wrong VM's evidence.
+		 */
+		u32	vm_pasid;
+	} pte_op_log[2048];
+	atomic_t		pte_op_next;
+	/*
+	 * Every page-table update claims a generation, and the generation is
+	 * published in adev->tlb_flushed_seq only after a *synchronous* host
+	 * FLUSH_ALL commands the MMU and returns.  Monotonic, wraps once every
+	 * 2^64 updates.
+	 */
+	atomic64_t		tlb_flush_seq;
+	u64			tlb_flushed_seq;
+	u64			tlb_fence_context;
+	/*
+	 * Stale faults counted and dropped this boot (DOC: fault_stale_lenient
+	 * in loonggpu_drv.c).  Bounded: past fault_stale_max the fatal handling
+	 * returns, so a genuine fault storm still isolates the pipe.
+	 */
+	atomic_t		stale_fault_drops;
+	/*
+	 * Snapshots taken at the *entry* of the fault handler, before any
+	 * printing: the interrupt's own timestamp and the acknowledged-flush
+	 * generation published by then.  The dump is printed milliseconds later
+	 * (16 page-table lines), so entry-versus-print tells whether the fault
+	 * was handled promptly or sat in a backlog - the difference between "the
+	 * access arrived after an acknowledged invalidation" (no ordering in
+	 * this driver can help) and "this report is stale, so its in-flight
+	 * reading is meaningless".
+	 */
+	u64			fault_ih_ts;
+	u64			fault_ih_flushed;
+	/*
+	 * Diagnostic: the page-directory base the driver last programmed into the
+	 * MMU for each vmid, and when.  An MMU fault on a VA
+	 * the VM has mapped has two readings - the walker used a stale PGD base,
+	 * or the tables are right and the entry is missing/invisible - and this
+	 * is what separates them: compare it with the root PD offset the VM has
+	 * *now* at fault time.
+	 */
+	struct {
+		u64	pgd;
+		u64	ts_ns;
+		int	pid;
+		/*
+		 * The GPU reset counter this value was recorded under.  A reset
+		 * clears every MMU register, so an entry from before the reset
+		 * says nothing about what the register holds now; comparing the
+		 * counter is what makes "the base is unchanged" a statement
+		 * about the hardware and not about the driver's memory.
+		 */
+		u32	reset_count;
+		/*
+		 * How many times this vmid's page-directory base has been
+		 * programmed, and whose VM the last program named.
+		 *
+		 * A vmid that two processes alternate on is rewritten on every
+		 * submission, and each rewrite is a window in which a walk that is
+		 * already in flight - on this ring's pipeline or on another ring
+		 * still holding work for that vmid - can sample the base between
+		 * the two 32-bit writes.  "addr 0x0, high address bits zero" is
+		 * what such a walk reports.  A fault whose vmid shows a large
+		 * change count with a vm_pasid that differs from the faulting
+		 * pasid is the fingerprint of that alternation; a fault whose vmid
+		 * was programmed once, for the faulting pasid, is not.
+		 */
+		u32	changes;
+		/* Writes whose value differed from the previous one: the only ones
+		 * that can tear a walk (a write of the value already in the
+		 * register cannot produce a different mixed pair). */
+		u32	real_changes;
+		u32	vm_pasid;
+		/*
+		 * The handover, not just the current owner.
+		 *
+		 * "vm_pasid == fault_pasid" answers "does the register name the
+		 * faulting process now" but not "did it name somebody else a
+		 * moment ago" - and a vmid that has just changed hands is exactly
+		 * when a walk that is still in flight (from the previous owner's
+		 * work, or sampled between the two 32-bit writes of the base) lands
+		 * in the wrong page directory.  prev_vm_pasid is the owner the vmid
+		 * had before this one, prev_ts_ns is when that owner programmed it,
+		 * and handovers counts the changes, so a fault can say "this vmid
+		 * was handed over N times, the last time T ms ago, from pasid X".
+		 */
+		u32	prev_vm_pasid;
+		u64	prev_ts_ns;
+		u32	handovers;
+		char	comm[16];
+	} vmid_pgd[16];
+	/*
+	 * Did the handover wait?
+	 *
+	 * vmid_pgd above says "this vmid changed owner"; it cannot say whether the
+	 * driver made the previous owner's work finish first.  That is the
+	 * difference between "the window was closed and something else faulted" and
+	 * "the window was open", so a fault dump has to be able to answer it.
+	 * Bounded ring, newest last.
+	 */
+	struct {
+		u64	ts_ns;
+		u32	vmid;
+		u32	prev_owner;
+		u32	new_owner;
+		u32	prev_pasid;
+		u32	new_pasid;
+		/* The peek found unfinished work, so this handover waited. */
+		bool	waited;
+		/* The wait covered every ring, not just the submitting one. */
+		bool	all_rings;
+	} vmid_handover[8];
+	unsigned int vmid_handover_pos;
+	/*
+	 * The last few VA ranges this device unmapped, newest last.
+	 *
+	 * One explanation for a protection fault at an address nothing maps is
+	 * that the access outlived its submission: the fence signalled, the
+	 * driver freed the buffer and unmapped its range, and a write that was
+	 * still in the memory system arrived afterwards.  The fault report has
+	 * no way to see that, so record the unmaps with a timestamp and print
+	 * them next to the fault: a free within the last few milliseconds, in
+	 * the faulting VM, is the fingerprint.
+	 */
+	/*
+	 * When the last recovery attempt finished.  A page-table walk that was in
+	 * flight when the device was reset is aborted and leaves a protection
+	 * fault behind - with no address recorded, which is why this class always
+	 * reads 0 - and that interrupt is delivered after the reset, attributed to
+	 * whoever owns the vmid by then.  Escalating those makes the cascade
+	 * self-sustaining: one fault, one reset, another fault, another reset.
+	 */
+	atomic64_t			recovery_done_ns;
+	atomic_t			reset_artifacts;
+	/*
+	 * The last few page-table updates this device issued, one entry per
+	 * submission that actually needed one.  A protection fault can be a walk
+	 * that started before the update and finished after it - that walk
+	 * belongs to no live submission, which is the shape the reports show
+	 * ("0 in-flight submissions" for the faulting vmid).
+	 */
+	struct {
+		u32	vmid;
+		u32	pasid;
+		u64	ts_ns;
+		int	pid;
+		char	comm[16];
+	} pt_flush_log[16];
+	u32 pt_flush_next;
+	struct {
+		u64	start;
+		u64	last;
+		u64	ts_ns;
+		u32	pasid;
+		int	pid;
+		char	comm[16];
+	} va_free_log[32];
+	u32 va_free_next;
+	/* The PASID of the last unresolvable graphics fault: recorded in the
+	 * interrupt handler, acted on by the recovery work in process context,
+	 * which then marks that client's contexts guilty (see
+	 * loonggpu_kill_pasid_contexts). */
+	atomic_t			offender_pasid;
+	/* The vmid the offender faulted on, so the isolation step can check that
+	 * the pasid still belongs to the VM that vmid was programmed for: pasid
+	 * numbers are recycled, and marking the wrong process guilty shuts a
+	 * healthy client out of the GPU for good (-ECANCELED on every submit). */
+	atomic_t			offender_vmid;
+	/*
+	 * Bounded fault storm: after this many unresolvable faults the driver
+	 * stops accepting new graphics submissions for a while (-EAGAIN) instead
+	 * of resetting again.  A new client's first submission can hang instead
+	 * of failing after a storm, and a refusal is recoverable where a hang is
+	 * not.
+	 */
+	atomic_t			storm_count;
+	atomic_long_t			storm_until;
+	atomic_t			storm_pasid;
 	struct loonggpu_vm_manager	vm_manager;
 
 	/* memory management */
@@ -1435,6 +1982,16 @@ struct loonggpu_device {
 	struct loonggpu_ring		*rings[LOONGGPU_MAX_RINGS];
 	bool				ib_pool_ready;
 	struct loonggpu_sa_manager	ring_tmp_bo;
+	/*
+	 * The block the post-reset control test builds its IB in.  It is
+	 * deliberately not part of ring_tmp_bo: that pool can be pinned by the
+	 * IB storage of the epoch being reset away, and a control test that
+	 * cannot allocate cannot test the hardware.  See
+	 * loonggpu_ib_get_for_test().
+	 */
+	struct loonggpu_bo		*ib_test_bo;
+	u64				ib_test_gpu_addr;
+	u32				*ib_test_ptr;
 
 	/* interrupts */
 	struct loonggpu_irq		irq;
@@ -1496,12 +2053,47 @@ struct loonggpu_device {
 
 	/* record hw reset is performed */
 	bool has_hw_reset;
+	/* The path the next manual recovery is asked to take
+	 * (LOONGGPU_RESET_PATH_*).  One-shot: the selection in
+	 * loonggpu_device_reset() consumes and clears it, and it can only pick
+	 * between paths the reset code already has - the soft attempt still falls
+	 * through to a full reset, and says so. */
+	int				reset_force_path;
 	u8				reset_magic[LOONGGPU_RESET_MAGIC_NUM];
 
 	/* record last mm index being written through WREG32*/
 	unsigned long last_mm_index;
 	bool                            in_gpu_reset;
+	/* A failed post-reset gate asks the next recovery to use the full device
+	 * reset instead of the per-engine one.  One-shot: the reset selection
+	 * consumes and clears it. */
+	bool force_full_reset;
+	/*
+	 * Set when the reset chain gives up ("leaving the device failed"): the
+	 * CP latch needs platform power, so nothing can be submitted again.
+	 * Teardown paths check it so that closing a client does not queue a
+	 * page-table clear that can only time out, each one waiting out its
+	 * fence in loonggpu_soft_pipeline_sync() because the CP never advances
+	 * far enough to write the fence word.
+	 */
+	bool device_failed;
 	struct mutex  lock_reset;
+	/* Final publish gate. Recovery closes it and advances the epoch before
+	 * touching scheduler or VM state. */
+	struct rw_semaphore admission_lock;
+	atomic64_t admission_epoch;
+	atomic64_t reset_epoch;
+	atomic_t admission_state;
+	/*
+	 * The last recovery's typed answer.  "The reset returned 0" is an
+	 * acknowledgement; stopped_mask says which domains the path that ran is
+	 * defined to have stopped, and control_ok says whether the known-good
+	 * test afterwards passed.  Consumers may only act on the third, and the
+	 * reason a device became terminal is recorded here instead of being
+	 * inferred from a message.
+	 */
+	struct loonggpu_reset_proof reset_proof;
+	enum loonggpu_offline_reason offline_reason;
 
 	struct loongson_vbios *vbios;
 	bool cursor_showed;
@@ -1513,6 +2105,49 @@ struct loonggpu_device {
 	struct loonggpu_doorbell		doorbell;
 	struct loonggpu_doorbell_index doorbell_index;
 };
+
+enum loonggpu_admission_state {
+	LOONGGPU_ADMISSION_OPEN = 0,
+	LOONGGPU_ADMISSION_CLOSED,
+	LOONGGPU_ADMISSION_RESTORING,
+	LOONGGPU_ADMISSION_OFFLINE,
+};
+
+
+/*
+ * One description of what this device can do, computed once.
+ *
+ * Every caller - the admission gate, the teardown paths and both query ioctls
+ * - asks this instead of testing a combination of its own, so a quarantined
+ * device cannot accept nothing while a teardown path still believes it can
+ * submit, and a device the reset chain has given up on is reported as lost
+ * rather than "recovery pending".
+ */
+struct loonggpu_admission_facts {
+	enum loonggpu_admission_state state;
+	bool quarantined;
+	bool recovery_pending;
+	bool device_failed;
+	/* New GPU work may be admitted right now. */
+	bool can_submit;
+	/* The state can be read: this stays true in every state, because telling
+	 * "recovering" from "dead" is the client's only exit. */
+	bool can_query;
+	/* Nothing will run again until the module is reloaded. */
+	bool terminal;
+	/* The LOONGGPU_CTX_QUERY2_FLAGS_* word, computed once so both query
+	 * ioctls cannot disagree.  The per-context flags (RESET/VRAMLOST/GUILTY)
+	 * are ORed in by the ioctls. */
+	u32 ctx_flags;
+};
+
+struct loonggpu_admission_facts loonggpu_admission_facts(struct loonggpu_device *adev);
+int loonggpu_admission_read_lock(struct loonggpu_device *adev, u64 *epoch);
+void loonggpu_admission_read_unlock(struct loonggpu_device *adev);
+void loonggpu_admission_close(struct loonggpu_device *adev,
+			      enum loonggpu_admission_state state);
+void loonggpu_admission_open(struct loonggpu_device *adev);
+bool loonggpu_device_cannot_submit(struct loonggpu_device *adev);
 
 static inline struct loonggpu_device *drm_to_adev(struct drm_device *ddev)
 {
@@ -1544,6 +2179,10 @@ int loonggpu_gpu_wait_for_idle(struct loonggpu_device *adev);
 
 uint64_t loonggpu_cmd_exec(struct loonggpu_device *adev, uint32_t cmd,
 			uint32_t arg0, uint32_t arg1);
+int loonggpu_cmd_port_lock(struct loonggpu_device *adev);
+void loonggpu_cmd_port_unlock(struct loonggpu_device *adev);
+uint64_t loonggpu_cmd_exec_locked(struct loonggpu_device *adev, uint32_t cmd,
+				 uint32_t arg0, uint32_t arg1);
 
 uint32_t loonggpu_mm_rreg(struct loonggpu_device *adev, uint32_t reg,
 			uint32_t acc_flags);
@@ -1643,6 +2282,8 @@ loonggpu_get_xdma_instance(struct loonggpu_ring *ring)
 #define loonggpu_asic_need_full_reset(adev) ((adev)->asic_funcs->need_full_reset((adev)))
 #define loonggpu_asic_init_doorbell_index(adev) (adev)->asic_funcs->init_doorbell_index((adev))
 #define loonggpu_gmc_flush_gpu_tlb(adev, vmid) ((adev)->gmc.gmc_funcs->flush_gpu_tlb((adev), (vmid)))
+/* Host-command TLB invalidate of every vmid (loonggpu_mmu.c). */
+int loonggpu_mmu_flush_all_tlb(struct loonggpu_device *adev);
 #define loonggpu_gmc_flush_gpu_retry(adev, vmid, port) ((adev)->gmc.gmc_funcs->flush_gpu_retry((adev), (vmid), (port)))
 #define loonggpu_gmc_emit_flush_gpu_tlb(r, vmid, addr) ((r)->adev->gmc.gmc_funcs->emit_flush_gpu_tlb((r), (vmid), (addr)))
 #define loonggpu_gmc_emit_pasid_mapping(r, vmid, pasid) ((r)->adev->gmc.gmc_funcs->emit_pasid_mapping((r), (vmid), (pasid)))
@@ -1654,12 +2295,6 @@ loonggpu_get_xdma_instance(struct loonggpu_ring *ring)
 #define loonggpu_vm_set_pte_pde(adev, ib, pe, addr, count, incr, flags) ((adev)->vm_manager.vm_pte_funcs->set_pte_pde((ib), (pe), (addr), (count), (incr), (flags)))
 #define loonggpu_ring_parse_cs(r, p, ib) ((r)->funcs->parse_cs((p), (ib)))
 #define loonggpu_ring_patch_cs_in_place(r, p, ib) ((r)->funcs->patch_cs_in_place((p), (ib)))
-#define loonggpu_ring_test_ring(r) ((r)->funcs->test_ring((r)))
-#define loonggpu_ring_test_cs(r, t) ((r)->funcs->test_cs((r), (t)))
-#define loonggpu_ring_test_tl_ib(r, t) ((r)->funcs->test_tl_ib((r), (t)))
-#define loonggpu_ring_test_ib(r, t) ((r)->funcs->test_ib((r), (t)))
-#define loonggpu_ring_test_xdma(r, t) ((r)->funcs->test_xdma((r), (t)))
-#define loonggpu_ring_test_bpipe(r, t) ((r)->funcs->test_bpipe((r), (t)))
 #define loonggpu_ring_get_rptr(r) ((r)->funcs->get_rptr((r)))
 #define loonggpu_ring_get_wptr(r) ((r)->funcs->get_wptr((r)))
 #define loonggpu_ring_set_wptr(r) ((r)->funcs->set_wptr((r)))
@@ -1716,6 +2351,15 @@ void *loonggpu_get_vram_info(struct device *dev, unsigned long *size);
  * KMS
  */
 extern const struct drm_ioctl_desc loonggpu_ioctls_kms[];
+
+/* DRM-side CPIPE user-mode compute queues (loonggpu/loonggpu_drm_userq.c). */
+struct loonggpu_fpriv;
+int loonggpu_drm_userq_ioctl(struct drm_device *dev, void *data,
+			     struct drm_file *filp);
+int loonggpu_drm_userq_fini(struct loonggpu_device *adev,
+			    struct drm_file *filp,
+			    struct loonggpu_fpriv *fpriv);
+void loonggpu_drm_userq_early_init(struct loonggpu_fpriv *fpriv);
 extern const int loonggpu_max_kms_ioctl;
 
 int loonggpu_driver_load_kms(struct drm_device *dev, unsigned long flags);
@@ -1780,4 +2424,19 @@ enum loonggpu_ib_pool_type {
 #include "loonggpu_object.h"
 
 int loonggpu_soft_pipeline_sync(struct loonggpu_ring *ring);
+signed long loonggpu_fence_wait_empty_timeout(struct loonggpu_ring *ring,
+					      unsigned long timeout_ms);
+
+/*
+ * Which fact the submit-time pipe sync waits on (see loonggpu_vm.c):
+ * 0 = nothing (default), 1 = the last submission's dma_fence, which signals
+ * when the pipe has finished the work, 2 and above = the ring writeback word,
+ * which the command processor writes before the pipe is done.
+ */
+extern int loonggpu_pipe_sync_fence;
+extern int loonggpu_vmid_handover_idle;
+extern int loonggpu_vmid_handover_idle_us;
+bool loonggpu_cp_wait_idle_us(struct loonggpu_device *adev, unsigned int usec);
+bool loonggpu_wait_cp_idle_at_boundary(struct loonggpu_device *adev,
+				       const char *why);
 #endif

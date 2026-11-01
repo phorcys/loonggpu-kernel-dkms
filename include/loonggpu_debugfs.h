@@ -4,11 +4,15 @@
 struct loonggpu_debugfs {
 	const struct drm_info_list	*files;
 	unsigned		num_files;
+	/* The component was registered before the minor's debugfs root
+	 * existed, so its files are still to be created. */
+	bool			created;
 };
 
 int loonggpu_debugfs_regs_init(struct loonggpu_device *adev);
 void loonggpu_debugfs_regs_cleanup(struct loonggpu_device *adev);
 int loonggpu_debugfs_init(struct loonggpu_device *adev);
+void loonggpu_debugfs_create_pending(struct loonggpu_device *adev);
 int loonggpu_debugfs_add_files(struct loonggpu_device *adev,
 			     const struct drm_info_list *files,
 			     unsigned nfiles);

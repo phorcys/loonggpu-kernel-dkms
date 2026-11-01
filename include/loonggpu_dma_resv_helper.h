@@ -3,6 +3,34 @@
 
 #include <conftest.h>
 
+/*
+ * The access gate needs dma_resv_add_fence().
+ *
+ * The gate a submission installs in every buffer reservation is the fence that
+ * loonggpu_job_resources.c publishes as its "no DMA may still touch this"
+ * answer.  Two facts make the modern form the only correct one:
+ *
+ *   - loonggpu_bo_fence() coerces an access fence to the exclusive (WRITE)
+ *     side, because the legacy CS BO list does not describe shader read/write
+ *     intent and a lifetime gate that a reader-side wait ignores is not a
+ *     gate;
+ *   - dma_resv_wait_timeout() only waits on fences whose recorded usage is at
+ *     least the requested one, so a fence parked on the shared/READ side is
+ *     invisible to a consumer that waits for WRITE.
+ *
+ * Without dma_resv_add_fence() there is no usage argument to pass, the
+ * coercion cannot be expressed, and the same code compiles into a shared fence
+ * that those waits ignore - a no-op gate that looks installed.  The driver
+ * already requires the usage API elsewhere (loonggpu_bo_wait_gpu_done() reads a
+ * reservation with DMA_RESV_USAGE_BOOKKEEP and
+ * dma_resv_for_each_fence_unlocked()), so an older kernel does not build
+ * anyway; this makes the reason explicit instead of leaving a link error or,
+ * worse, a silent downgrade.
+ */
+#if !defined(LG_DMA_RESV_ADD_FENCE)
+#error "loonggpu: this tree needs dma_resv_add_fence() (Linux >= 5.19). Without it the access gate a submission installs in a buffer reservation becomes a shared fence that usage-filtered waits ignore, i.e. a no-op lifetime gate. Do not re-enable an older branch here without also giving every wait_all=false consumer (loonggpu_bo_kmap(), loonggpu_gem.c's wait, loonggpu_mn.c's invalidate) a wait-all form."
+#endif
+
 #if defined(LG_LINUX_DMA_RESV_H_PRESENT)
 #include <linux/dma-resv.h>
 #else

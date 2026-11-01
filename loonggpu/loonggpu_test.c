@@ -96,7 +96,7 @@ static void loonggpu_do_test_moves(struct loonggpu_device *adev)
 
 		loonggpu_bo_kunmap(gtt_obj[i]);
 
-		r = loonggpu_copy_buffer(ring, gart_addr, vram_addr,
+		r = loonggpu_copy_buffer(ring, gtt_obj[i], vram_obj, gart_addr, vram_addr,
 				       size, NULL, &fence, false, false);
 
 		if (r) {
@@ -141,7 +141,7 @@ static void loonggpu_do_test_moves(struct loonggpu_device *adev)
 
 		loonggpu_bo_kunmap(vram_obj);
 
-		r = loonggpu_copy_buffer(ring, vram_addr, gart_addr,
+		r = loonggpu_copy_buffer(ring, vram_obj, gtt_obj[i], vram_addr, gart_addr,
 				       size, NULL, &fence, false, false);
 
 		if (r) {

@@ -10,11 +10,9 @@ include $(src)/loonggpu/loonggpu-sources.Kbuild
 include $(src)/loonggpu-bridge/loonggpu-bridge.Kbuild
 include $(src)/lgkcd/lgkcd.Kbuild
 
-ifndef CONFIG_PAGE_SIZE_4KB
 LOONGGPU_OBJECTS = $(patsubst %.c,%.o,$(LOONGGPU_SOURCES))
 LOONGGPU_BRIDGE_OBJECTS = $(patsubst %.c,%.o,$(LOONGGPU_BRIDGE_SOURCES))
 LGKCD_OBJECTS = $(patsubst %.c,%.o,$(LGKCD_SOURCES))
-endif
 
 obj-m += loonggpu.o
 loonggpu-y := $(LOONGGPU_OBJECTS)
@@ -68,6 +66,7 @@ LG_CONFTEST_TYPE_COMPILE_TESTS += drm_driver_prime_flag_present
 LG_CONFTEST_TYPE_COMPILE_TESTS += drm_driver_irq_shared_flag_present
 
 LG_CONFTEST_FUNCTION_COMPILE_TESTS += drm_sched_stop
+LG_CONFTEST_FUNCTION_COMPILE_TESTS += drm_sched_start
 LG_CONFTEST_FUNCTION_COMPILE_TESTS += drm_sched_job_cleanup
 LG_CONFTEST_FUNCTION_COMPILE_TESTS += drm_fb_helper_fill_info
 LG_CONFTEST_FUNCTION_COMPILE_TESTS += drm_need_swiotlb

@@ -43,9 +43,8 @@
 #include <linux/version.h>
 
 /*
- * drm_sched_hw_job_reset() was replaced with drm_seched_stop.
- *
- * fix case 7.
+ * drm_sched_stop() replaced drm_sched_hw_job_reset(); kernels older than the
+ * rename only have the latter.
  */
 static inline void lg_drm_sched_stop(struct drm_gpu_scheduler *sched,
 				     struct drm_sched_job *bad)
@@ -57,10 +56,21 @@ static inline void lg_drm_sched_stop(struct drm_gpu_scheduler *sched,
 #endif
 }
 
-/*
- * Use drm_sched_job_cleanup() .
- *
- */
+static inline int lg_drm_sched_start(struct drm_gpu_scheduler *sched,
+				     int error)
+{
+#if defined(LG_DRM_SCHED_START_PRESENT)
+	drm_sched_start(sched, error);
+	return 0;
+#else
+	/* Kernels predating drm_sched_start have no restart contract; callers
+	 * must keep the device gated rather than pretending unpark is enough. */
+	(void)sched;
+	(void)error;
+	return -EOPNOTSUPP;
+#endif
+}
+
 static inline void lg_drm_sched_job_cleanup(struct drm_sched_job *job)
 {
 #if defined(LG_DRM_SCHED_JOB_CLEANUP_PRESENT)
@@ -68,12 +78,7 @@ static inline void lg_drm_sched_job_cleanup(struct drm_sched_job *job)
 #endif
 }
 
-/*
- * If the function drm_fb_helper_fill_info() is not present,
- * implement it.
- *
- * fix case 22.
- */
+/* Kernels without drm_fb_helper_fill_info() get the same fields filled here. */
 static inline void lg_drm_fb_helper_fill_info(struct fb_info *info,
 					      struct drm_fb_helper *fb_helper,
 					      struct drm_fb_helper_surface_size *sizes)
@@ -93,9 +98,6 @@ static inline void lg_drm_fb_helper_fill_info(struct fb_info *info,
 #endif
 }
 
-/*
- * fix case 1/10/13
- */
 static inline int lg_loonggpu_ttm_bo_device_init(struct loonggpu_device *adev,
 					#if defined(LG_DRM_TTM_TTM_DEVICE_H_PRESENT)
 					      struct ttm_device_funcs *driver
@@ -141,9 +143,6 @@ static inline int lg_loonggpu_ttm_bo_device_init(struct loonggpu_device *adev,
 #endif
 }
 
-/*
- * fix case 25.
- */
 static inline int lg_ttm_eu_reserve_buffers(struct ww_acquire_ctx *ticket,
 					    struct list_head *list, bool intr,
 					    struct list_head *dups, bool del_lru)
@@ -155,9 +154,6 @@ static inline int lg_ttm_eu_reserve_buffers(struct ww_acquire_ctx *ticket,
 #endif
 }
 
-/*
- * fix case 26
- */
 static inline int lg_drm_syncobj_find_fence(struct drm_file *file_private,
 					    u32 handle, u64 point, u64 flags,
 					    struct dma_fence **fence)
@@ -186,9 +182,6 @@ static inline void lg_ttm_bo_move_to_lru_tail(lg_ttm_bo_move_define_args)
 #endif
 }
 
-/*
- * fix case 35
- */
 static inline int lg_drm_hdmi_avi_infoframe_from_display_mode(
 						struct hdmi_avi_infoframe *frame,
 						struct drm_connector *connector,
@@ -200,10 +193,7 @@ static inline int lg_drm_hdmi_avi_infoframe_from_display_mode(
 #else
 	bool is_hdmi2_sink;
 
-	/*
-         * FIXME: sil-sii8620 doesn't have a connector around when
-         * we need one, so we have to be prepared for a NULL connector.
-         */
+	/* sil-sii8620 hands over no connector, so NULL is expected here. */
 	if (!connector)
 		is_hdmi2_sink = true;
 	else
@@ -215,9 +205,6 @@ static inline int lg_drm_hdmi_avi_infoframe_from_display_mode(
 #endif
 }
 
-/*
- * fix case 5
- */
 lg_dma_resv_t *lg_loonggpu_gem_prime_res_obj(struct drm_gem_object *obj);
 
 #if defined(LG_DRM_DRIVER_HAS_GEM_PRIME_RES_OBJ)
@@ -227,9 +214,6 @@ lg_dma_resv_t *lg_loonggpu_gem_prime_res_obj(struct drm_gem_object *obj);
 #define LG_DRM_DRIVER_GEM_PRIME_RES_OBJ_CALLBACK
 #endif
 
-/*
- * fix case 24
- */
 static inline void lg_ttm_validate_buffer_set_shared(struct ttm_validate_buffer *valid_buf, unsigned int num_shared)
 {
 #if defined(LG_TTM_VALIDATE_BUFFER_HAS_NUM_SHARED)
@@ -248,9 +232,6 @@ static inline void lg_ttm_validate_buffer_copy_shared(struct ttm_validate_buffer
 #endif
 }
 
-/*
- * fix case 34
- */
 static inline bool lg_drm_crtc_state_async_flip(struct drm_crtc_state *state)
 {
 #if defined(LG_DRM_CRTC_STATE_HAS_ASYNC_FLIP)
@@ -260,9 +241,6 @@ static inline bool lg_drm_crtc_state_async_flip(struct drm_crtc_state *state)
 #endif
 }
 
-/*
- * fix case 32
- */
 static inline bool lg_drm_need_swiotlb(int dma_bits)
 {
 #if defined(LG_DRM_NEED_SWIOTLB_PRESENT)
@@ -272,9 +250,6 @@ static inline bool lg_drm_need_swiotlb(int dma_bits)
 #endif
 }
 
-/*
- * fix case 4/28
- */
 static inline struct dma_buf *lg_drm_gem_prime_export(struct drm_gem_object *gobj,
 						      int flags)
 {

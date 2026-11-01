@@ -12,8 +12,8 @@ struct firmware;
  */
 struct loonggpu_gmc_funcs {
 	/* flush the vm tlb via mmio */
-	void (*flush_gpu_tlb)(struct loonggpu_device *adev,
-			      uint32_t vmid);
+	int (*flush_gpu_tlb)(struct loonggpu_device *adev,
+			    uint32_t vmid);
 	/* flush the vm tlb via ring */
 	uint64_t (*emit_flush_gpu_tlb)(struct loonggpu_ring *ring, unsigned vmid,
 				       uint64_t pd_addr);
@@ -50,8 +50,8 @@ struct loonggpu_vm_fault_info {
 struct loonggpu_gmc {
 	resource_size_t		aper_size;
 	resource_size_t		aper_base;
-	/* for some chips with <= 32MB we need to lie
-	 * about vram size near mc fb location */
+	/* Some chips with <= 32MB need the reported VRAM size to be a lie near
+	 * the MC FB location. */
 	u32 			dma_bits;
 	u64			mc_vram_size;
 	u64			visible_vram_size;

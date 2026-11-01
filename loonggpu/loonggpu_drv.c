@@ -43,7 +43,35 @@ int loonggpu_testing;
 int loonggpu_disp_priority;
 int loonggpu_msi = -1;
 int loonggpu_lockup_timeout = 10000;
-int loonggpu_gfx_lockup_timeout = 2000;
+/*
+ * The timeout has to cover one legitimate long submission: 2000 ms does not,
+ * and a ring that times out while the command processor is still moving costs
+ * a device reset.  The value is latched into the ring at init, so writing the
+ * parameter does not change a live ring.
+ */
+int loonggpu_gfx_lockup_timeout = 30000;
+/*
+ * Submit-time pipe sync: which completion fact to wait on, if any.
+ *
+ * 0 (default): do not wait.  Both waiting arms run inside the ring's emit path,
+ * so one slow submission blocks every later submission on that ring and then
+ * refuses them: a single stalled transform-feedback submission holds the gfx
+ * ring for the whole lockup timeout, and the submissions queued behind it fail
+ * with -ETIMEDOUT.
+ *
+ * 1: wait on the last submission's dma_fence, which signals when the pipe has
+ * finished the work.  Bounded by gfx_lockup_timeout, and a refusal rather than
+ * a retry when it expires.
+ * 2: poll the ring writeback word, i.e. the command processor's progress.  That
+ * word is written as soon as the CP issues the fence packet, before the pipe
+ * has finished reading the work, so a page directory can be reprogrammed
+ * underneath a pipe that is still walking it; the CP stalls and no reset brings
+ * it back.
+ *
+ * Neither arm provides the ordering a VMID or page-directory reprogram needs -
+ * see loonggpu_vm_flush() - so the default is "do not pretend".
+ */
+int loonggpu_pipe_sync_fence;
 int loonggpu_dpm = 0;
 int loonggpu_runtime_pm = -1;
 int loonggpu_vm_size = -1;
@@ -52,6 +80,112 @@ int loonggpu_vm_fault_stop;
 int loonggpu_vm_debug;
 int loonggpu_vram_page_split = 2048;
 int loonggpu_vm_update_mode = -1;
+
+/*
+ * Diagnostic: log the VMID each VM is bound to, with its PASID and page
+ * directory.  A fault that names a VMID from the KCD partition for a DRM queue
+ * is either an allocator handing out the wrong partition or a firmware that
+ * ignores the binding, and this trace tells the two apart.  Runtime writable.
+ */
+bool loonggpu_vmid_trace;
+/*
+ * Log every page-table clear job with the fences it waited on.  One dev_info()
+ * per page-table job fills the kernel ring buffer and evicts the fault and BUG
+ * lines that matter, so this is off by default.
+ */
+bool loonggpu_vm_trace_pte;
+/*
+ * The out-of-band host-command TLB invalidate that loonggpu_vm_flush() issues
+ * for a client job.  Off by default because it runs synchronously, before the
+ * job is submitted, while the VMID may still have the previous owner's work in
+ * flight: forcing that work to re-walk under a page directory that is being
+ * reprogrammed for the new owner is what a protection fault at an address
+ * nothing maps looks like.  The ring-ordered flush emitted just after it does
+ * the same invalidation in order.
+ */
+int loonggpu_host_tlb_flush;
+/*
+ * With this set, an unresolvable fault at address 0 that belongs to a vmid with
+ * no submission in flight is logged, counted and dropped: no quarantine and no
+ * reset.  Off by default, because it deliberately leaves a possibly stuck
+ * engine alone: if the device keeps rendering the quarantine was the problem,
+ * and if the ring wedges instead the fault really did poison the pipe.
+ */
+int loonggpu_fault_addr0_lenient;
+/*
+ * DOC: fault_stale_lenient (int)
+ *
+ * A graphics fault whose vmid has nothing in flight, at an address this VM's
+ * page tables did have and no longer do, is counted and dropped instead of
+ * quarantining the pipe.
+ *
+ * This is not the address-0 case in disguise.  The clear that removed the entry
+ * was submitted by loonggpu_vm_clear_freed(), the page-table log records the
+ * flush generation it was handed, and a FLUSH_ALL was acknowledged afterwards -
+ * so the entry is gone and the hardware has already executed the invalidation,
+ * and no submission of this vmid is outstanding.  What is left is an access
+ * that was already inside the memory system when the entry went away.  Nothing
+ * in this driver observes "no request is in flight" (the gfx is_idle stub
+ * returns true unconditionally, and the FTLB acknowledgement does not drain
+ * pending translations), so no ordering can prevent it and no fence can wait
+ * for it.  Treating it as fatal turns one abandoned access into a quarantine,
+ * failed resets and a reboot.
+ *
+ * The evidence requirement is what keeps this from hiding real bugs: a fault
+ * only counts as stale when the page-table log shows this VM removed that exact
+ * address within fault_stale_window_ms.  Anything else - a client bug, a table
+ * that never had the entry, a fault with work still in flight - keeps the fatal
+ * handling, and after fault_stale_max drops in one boot the fatal handling
+ * comes back as well.
+ */
+int loonggpu_fault_stale_lenient = 1;
+int loonggpu_fault_stale_window_ms = 5000;
+int loonggpu_fault_stale_max = 64;
+/*
+ * Require "nothing of this vmid in flight" before a stale fault is dropped.
+ *
+ * On by default, and it is the condition most likely to block the drop:
+ * loonggpu_vmid_has_inflight() compares the per-ring submit log against the
+ * ring's retired sequence, and that sequence advances in the fence interrupt,
+ * so under a report backlog the answer at fault time can be "still in flight"
+ * while the same question a few milliseconds later answers "empty".  Turning
+ * this off keeps the evidence requirement (the page-table log must show that
+ * this VM removed that address) and drops only the idleness one.
+ */
+int loonggpu_fault_stale_need_idle = 1;
+/*
+ * Classify a fault by the VMID partition whenever the faulting VM is not a
+ * *compute* VM.
+ *
+ * Off by default.  With the fallback on, a live graphics client whose VMID is
+ * in the KCD half (4..7) is classified compute, so the fault takes the compute
+ * path (quarantine; a DRM VM has no graceful handler) and
+ * mmu_process_interrupt() returns before printing the vector, ring and
+ * in-flight block - the only record a graphics fault has.  The fallback runs
+ * only when the VM is gone.  Writable so the rule can be restored in a running
+ * system.
+ */
+int loonggpu_fault_class_legacy;
+/*
+ * How much of the bottom of the GPU address space stays unmapped.
+ *
+ * A client VM never maps anything below 1 MiB (see loonggpu_vm.h), so any
+ * address the hardware reports below it is an address nobody owns.  With the
+ * floor at 0 a client can map VA 0 itself, which answers whether the hardware
+ * really accesses address 0 or reports 0 for a cause that is not an address at
+ * all.  Default 1024 KiB; diagnostic only, because a VM that maps VA 0 hides a
+ * real null-pointer access instead of reporting it.
+ */
+unsigned loonggpu_va_reserved_kb = 1024;
+/*
+ * When a graphics fault lands on a VA the VM has mapped and the per-vmid FTLB
+ * plus retry does not release the engine, additionally invalidate *every* vmid
+ * before retrying.  The fault vector carries the vmid the pipeline is
+ * currently bound to, and a graphics vmid is recycled between clients, so the
+ * negative translation that has to go can belong to a different vmid than the
+ * one reported.  Off by default.
+ */
+int loonggpu_fault_flush_all;
 int loonggpu_exp_hw_support;
 int loonggpu_sched_jobs = 32;
 int loonggpu_sched_hw_submission = 2;
@@ -69,14 +203,17 @@ int loonggpu_ls7a2000_mode_limit_soft = 0;
 
 /**
  * DOC: panel_cfg_clk_pol (int)
- * Panel config register clock pol. The default is 1.
+ * Panel config register clock polarity.  The variable ships as -1 and nothing
+ * reads it: there is no panel-config writer in this driver, so the parameter
+ * changes nothing.
  */
 MODULE_PARM_DESC(panel_cfg_clk_pol, "Panel config register clock pol");
 module_param_named(panel_cfg_clk_pol, loonggpu_panel_cfg_clk_pol, int, 0600);
 
 /**
  * DOC: panel_cfg_de_pol (int)
- * Panel config register de pol. The default is 0.
+ * Panel config register data-enable polarity.  The variable ships as -1 and
+ * nothing reads it, exactly like panel_cfg_clk_pol.
  */
 MODULE_PARM_DESC(panel_cfg_de_pol, "Panel config register de pol");
 module_param_named(panel_cfg_de_pol, loonggpu_panel_cfg_de_pol, int, 0600);
@@ -158,15 +295,24 @@ module_param_named(lockup_timeout, loonggpu_lockup_timeout, int, 0444);
 
 /**
  * DOC: gfx_lockup_timeout (int)
- * Set GPU gfx scheduler timeout value in ms. Value 0 is invalidated, will be adjusted to 2000.
- * Negative values mean 'infinite timeout' (MAX_JIFFY_OFFSET). The default is 2000.
+ * Set GPU gfx scheduler timeout value in ms.  Value 0 is invalidated and
+ * adjusted to 2000.  Negative values mean 'infinite timeout'
+ * (MAX_JIFFY_OFFSET).  The default is 30000.
  */
-MODULE_PARM_DESC(gfx_lockup_timeout, "GPU gfx lockup timeout in ms > 0 (default 2000)");
-module_param_named(gfx_lockup_timeout, loonggpu_gfx_lockup_timeout, int, 0444);
+MODULE_PARM_DESC(gfx_lockup_timeout,
+	"GPU gfx lockup timeout in ms > 0 (default 30000); latched into the ring at init, so a runtime write does not change a live ring");
+/* Writable (0644), so that "the pipe is dead" can be told from "this draw
+ * legitimately takes longer than the timeout" without a rebuild. */
+module_param_named(gfx_lockup_timeout, loonggpu_gfx_lockup_timeout, int, 0644);
+
+MODULE_PARM_DESC(pipe_sync_fence,
+	"Submit-time pipe sync: 0 = off (default), 1 = wait on the last submission's dma_fence, 2 = poll the writeback word");
+module_param_named(pipe_sync_fence, loonggpu_pipe_sync_fence, int, 0644);
 
 /**
  * DOC: dpm (int)
- * Override for dynamic power management setting (1 = enable, 0 = disable). The default is -1 (auto).
+ * Override for dynamic power management setting (1 = enable, 0 = disable,
+ * -1 = auto).  The default is 0: DPM is off unless asked for.
  */
 MODULE_PARM_DESC(dpm, "DPM support (1 = enable, 0 = disable, -1 = auto)");
 module_param_named(dpm, loonggpu_dpm, int, 0644);
@@ -214,12 +360,194 @@ module_param_named(vm_debug, loonggpu_vm_debug, int, 0644);
  */
 MODULE_PARM_DESC(vm_update_mode, "VM update using CPU (0 = never (default except for large BAR(LB)), 1 = Graphics only, 2 = Compute only (default for LB), 3 = Both");
 module_param_named(vm_update_mode, loonggpu_vm_update_mode, int, 0444);
+/*
+ * Counters for the page-directory programming decision in
+ * mmu_emit_flush_gpu_tlb(): how many times the two PGD WREGs were emitted and
+ * how many times they were skipped because the register already held the
+ * value.  Read-only module parameters rather than a printk, because a printk
+ * on this per-submission path is slow enough to time a submission out.
+ */
+unsigned long loonggpu_pgd_writes;
+unsigned long loonggpu_pgd_skips;
+/*
+ * Treat a VMID that is about to change owner as busy until the previous
+ * owner's work has retired, not merely been scheduled (default 1).
+ *
+ * loonggpu_sync_peek_fence() relaxes same-ring fences to "the scheduled fence
+ * has signalled", which is sound while a VMID keeps its owner - the ring orders
+ * the work - and unsound when the VMID is handed to another VM, because the
+ * reuse reprograms the page-directory register underneath work that is still
+ * executing.  Runtime writable.
+ */
+int loonggpu_vmid_strict_idle = 1;
+module_param_named(vmid_strict_idle, loonggpu_vmid_strict_idle, int, 0644);
+MODULE_PARM_DESC(vmid_strict_idle,
+	"Wait for a VMID's previous owner to retire before giving it to another VM (default 1; 0 = accept the scheduled fence)");
+/*
+ * Skip the page-directory WREGs when the MMU already holds that base.
+ *
+ * Default 0: write the pair on every submission, as the vendor driver does.
+ * The skip cannot be made honest on this part - host reads of the whole 0x10000
+ * block return 0, so the driver's own bookkeeping is the only input, and the
+ * register is shared with the other pipe and with anything the firmware
+ * reprograms.  A skip that turns out to be wrong leaves the walker with a page
+ * directory nobody programmed, which is not worth the few percent it buys.
+ */
+int loonggpu_pgd_skip;
+/*
+ * Write only the page-directory base halves that move (default 0).
+ *
+ * A 32-bit WREG cannot be sampled half-way through, so only a base that moves
+ * both halves can tear.  Off: the unconditional pair is what the vendor driver
+ * programs.
+ */
+int loonggpu_pgd_partial_write;
+/*
+ * Microseconds to pause before reprogramming a page-directory base that really
+ * changes, so a walk already in the memory system can land before the base it
+ * was translating for moves.  0 disables it.
+ */
+int loonggpu_vmid_grace_us;
+/*
+ * Debug only: drop a queued VA clear without writing the page table.
+ *
+ * With 1, loonggpu_vm_clear_freed() frees the queued mapping and leaves the PTE
+ * present: the range is not returned to the allocator (the mapping is gone from
+ * vm->freed and the bo_va goes with it), so nothing else can map over it, but
+ * the translation keeps pointing at memory TTM may hand out again.  That is why
+ * this defaults to 0 and must never ship as anything else: it is a diagnostic
+ * that trades correctness for a yes/no answer about one mechanism.
+ */
+int loonggpu_vm_skip_clear_freed;
+module_param_named(vmid_grace_us, loonggpu_vmid_grace_us, int, 0644);
+MODULE_PARM_DESC(vmid_grace_us,
+	"Microseconds to pause before a real page-directory base change (default 0, 0 disables)");
+/*
+ * 1 = ask the command processor for idle when a VMID changes owner and before a
+ * VM's page tables are freed.
+ *
+ * Both are events where the hardware may still be executing against the *old*
+ * page directory: the handover rewrites the PD base of a VMID that the previous
+ * client's packets may still name, and loonggpu_vm_fini() frees the levels of a
+ * VM whose last packets may still be walking them.  The waits those paths
+ * already take are fence waits, and a fence is a command-processor event, so
+ * what this observes is the walker's own idle state, not a pipe drain.  A walk
+ * in that window reports an access at an address nothing maps, either in-window
+ * but unmapped or plainly outside the client VA window - the shape a walk that
+ * read freed memory as a page-table entry produces.
+ *
+ * The wait is bounded and silent (loonggpu_wait_cp_idle_at_boundary): it polls
+ * the CP status word for vmid_handover_idle_us and counts a timeout instead of
+ * printing one, because a busy CP at a client switch is normal.  On by default.
+ */
+int loonggpu_vmid_handover_idle = 1;
+module_param_named(vmid_handover_idle, loonggpu_vmid_handover_idle, int, 0644);
+MODULE_PARM_DESC(vmid_handover_idle,
+	"1 = wait (bounded) for the command processor to report idle at a VMID handover and before a VM's page tables are freed (default 1)");
+
+/*
+ * How long that wait may take, in microseconds.
+ *
+ * 20 ms covers a normal client switch against a busy CP (a few ms of queued
+ * draws) without stalling a submission path for a multi-second draw; the count
+ * of expiries is exposed as cp_idle_timeouts so a boot can show whether it is
+ * enough.  0 disables the wait even when vmid_handover_idle=1.
+ */
+int loonggpu_vmid_handover_idle_us = 20000;
+module_param_named(vmid_handover_idle_us, loonggpu_vmid_handover_idle_us, int, 0644);
+MODULE_PARM_DESC(vmid_handover_idle_us,
+	"Microseconds the VMID-handover/VM-teardown CP idle wait may take (default 20000, 0 disables)");
+/*
+ * 1 = on a ring timeout, dump where the command processor stopped (its read
+ * pointer, the fence writeback, the 96 ring dwords around rptr, the timed-out
+ * job's indirect buffer and the vmid bookkeeping) before the recovery destroys
+ * that state.  Read-only; see loonggpu_ring_dump_stuck() in loonggpu_job.c.
+ */
+int loonggpu_stuck_dump = 1;
+module_param_named(stuck_dump, loonggpu_stuck_dump, int, 0644);
+MODULE_PARM_DESC(stuck_dump,
+	"1 = dump the command processor's position and the ring around it on a ring timeout (default 1)");
+/*
+ * 1 = skip the per-submission FLUSH_VMID when the vmid's page-directory base
+ * did not move in that call.  The invalidate is emitted on every submission,
+ * but a page-table update that leaves the base alone still needs the
+ * invalidation and is not visible from that function, so this stays 0.
+ */
+int loonggpu_flush_skip;
+module_param_named(flush_skip, loonggpu_flush_skip, int, 0644);
+MODULE_PARM_DESC(flush_skip,
+	"1 = skip the vm invalidate when the page-directory base did not change (default 0)");
+module_param_named(vm_skip_clear_freed, loonggpu_vm_skip_clear_freed, int, 0644);
+MODULE_PARM_DESC(vm_skip_clear_freed,
+	"1 = do not write the page table when a VA is freed (debugging only, default 0)");
+module_param_named(pgd_partial_write, loonggpu_pgd_partial_write, int, 0644);
+MODULE_PARM_DESC(pgd_partial_write,
+	"Write only the page-directory base dwords that changed (default 0)");
+
+module_param_named(pgd_skip, loonggpu_pgd_skip, int, 0644);
+MODULE_PARM_DESC(pgd_skip,
+	"Skip the page-directory register write when the MMU already holds that base (default 0 = always write; 1 = read back and skip)");
+module_param_named(pgd_writes, loonggpu_pgd_writes, ulong, 0444);
+MODULE_PARM_DESC(pgd_writes,
+	"Times a page-directory base was actually programmed into the MMU");
+module_param_named(pgd_skips, loonggpu_pgd_skips, ulong, 0444);
+MODULE_PARM_DESC(pgd_skips,
+	"Times the program was skipped because the register already held that base");
+module_param_named(vmid_trace, loonggpu_vmid_trace, bool, 0644);
+module_param_named(host_tlb_flush, loonggpu_host_tlb_flush, int, 0644);
+MODULE_PARM_DESC(host_tlb_flush,
+	"Out-of-band host-command TLB invalidate per submission (default 0: the ring-ordered flush in loonggpu_vm_flush() is used instead)");
+/*
+ * Recovery retires the access bundles of every ring after a successful reset,
+ * which is only correct when that reset really replaced every engine.  A path
+ * that cannot say which domains it stopped - a per-IP soft reset stops nothing
+ * this driver can name - makes that inference an assumption.  This knob
+ * chooses what happens to a ring whose domain the path did not cover:
+ *
+ *   0  retire it anyway (default)
+ *   1  escalate once to a full reset and latch if that is not covered either
+ *   2  latch immediately: close admission with OFFLINE_UNQUIESCED, keep the
+ *      bundles, and say which domain was not proven stopped
+ */
+unsigned int loonggpu_domain_stop_policy;
+module_param_named(domain_stop_policy, loonggpu_domain_stop_policy, uint, 0644);
+MODULE_PARM_DESC(domain_stop_policy,
+	"Recovery policy for a ring whose domain the reset did not prove stopped: 0 retire (default), 1 escalate once then latch, 2 latch");
+module_param_named(fault_class_legacy, loonggpu_fault_class_legacy, int, 0644);
+module_param_named(fault_addr0_lenient, loonggpu_fault_addr0_lenient, int, 0644);
+MODULE_PARM_DESC(fault_addr0_lenient,
+	"An unresolvable fault at address 0 whose vmid has no submission in flight is counted and dropped instead of quarantining the pipe (default 0: keep the fatal handling)");
+module_param_named(fault_stale_lenient, loonggpu_fault_stale_lenient, int, 0644);
+MODULE_PARM_DESC(fault_stale_lenient,
+	"Count and drop a graphics fault with nothing in flight whose address this VM's page tables removed recently, instead of quarantining the pipe (default 1)");
+module_param_named(fault_stale_window_ms, loonggpu_fault_stale_window_ms, int, 0644);
+MODULE_PARM_DESC(fault_stale_window_ms,
+	"How long a page-table clear stays current evidence for fault_stale_lenient, in ms (default 5000)");
+module_param_named(fault_stale_need_idle, loonggpu_fault_stale_need_idle, int, 0644);
+MODULE_PARM_DESC(fault_stale_need_idle,
+	"Require that nothing of the faulting vmid is in flight before dropping a stale fault (default 1; 0 keeps only the page-table-log evidence)");
+module_param_named(fault_stale_max, loonggpu_fault_stale_max, int, 0644);
+MODULE_PARM_DESC(fault_stale_max,
+	"How many stale faults may be dropped in one boot before the fatal handling returns (default 64)");
+module_param_named(va_reserved_kb, loonggpu_va_reserved_kb, uint, 0644);
+MODULE_PARM_DESC(va_reserved_kb,
+	"Bottom of the GPU address space left unmapped, in KiB (default 1024, the client-VM floor; 0 lets a client map VA 0 so the address-0 fault can be told from a hardware report that carries no address)");
+MODULE_PARM_DESC(fault_class_legacy,
+	"Classify a fault by the VMID partition whenever the VM is not compute (default 0: classify by the VM that owns the PASID, and use the partition only when that VM is gone)");
+MODULE_PARM_DESC(vmid_trace, "Log VM to VMID bindings (diagnostic, default 0)");
+module_param_named(vm_trace_pte, loonggpu_vm_trace_pte, bool, 0644);
+MODULE_PARM_DESC(vm_trace_pte,
+	"Log every page-table clear job with the fences it waited on (diagnostic, default 0; one line per PTE job can flood dmesg)");
+module_param_named(fault_flush_all, loonggpu_fault_flush_all, int, 0644);
+MODULE_PARM_DESC(fault_flush_all,
+	"Also invalidate every vmid before retrying a present-mapping fault (default 0)");
 
 /**
  * DOC: vram_page_split (int)
- * Override the number of pages after we split VRAM allocations (default 1024, -1 = disable). The default is 1024.
+ * Override the number of pages after the driver splits VRAM allocations
+ * (default 2048, -1 = disable).
  */
-MODULE_PARM_DESC(vram_page_split, "Number of pages after we split VRAM allocations (default 1024, -1 = disable)");
+MODULE_PARM_DESC(vram_page_split, "Number of pages after the driver splits VRAM allocations (default 2048, -1 = disable)");
 module_param_named(vram_page_split, loonggpu_vram_page_split, int, 0444);
 
 /**
@@ -252,7 +580,8 @@ module_param_named(job_hang_limit, loonggpu_job_hang_limit, int, 0444);
 
 /**
  * DOC: gpu_recovery (int)
- * Set to enable GPU recovery mechanism (1 = enable, 0 = disable). The default is -1 (auto, disabled except SRIOV).
+ * Set to enable GPU recovery mechanism (1 = enable, 0 = disable, -1 = auto).
+ * The default is 1: recovery is on.
  */
 MODULE_PARM_DESC(gpu_recovery, "Enable GPU recovery mechanism, (1 = enable, 0 = disable, -1 = auto)");
 module_param_named(gpu_recovery, loonggpu_gpu_recovery, int, 0444);
@@ -408,7 +737,7 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 	}
 	ret = pci_enable_device(pdev);
 	if (ret)
-		return -EINVAL;
+		return ret;
 
 	loongson_gpu_pdev = pdev;
 	pci_gpu_flags = flags;
@@ -428,11 +757,8 @@ loonggpu_pci_shutdown(struct pci_dev *pdev)
 	struct drm_device *dev = pci_get_drvdata(pdev);
 	struct loonggpu_device *adev = dev->dev_private;
 
-	/* if we are running in a VM, make sure the device
-	 * torn down properly on reboot/shutdown.
-	 * unfortunately we can't detect certain
-	 * hypervisors so just do this all the time.
-	 */
+	/* Tear the device down in case it runs in a VM and the hypervisor
+	 * needs it: that is not detectable, so it is done unconditionally. */
 	loonggpu_device_ip_suspend(adev);
 }
 
@@ -547,7 +873,7 @@ void *loonggpu_get_vram_info(struct device *dev, unsigned long *size)
 {
 	struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER };
 	const union acpi_object *desc, *uuid, *dcvram_desc = NULL;
-	const union acpi_object *el0, *el1, *el2;
+	const union acpi_object *el0, *el1 = NULL, *el2 = NULL;
 	acpi_status status;
 	int i;
 
@@ -648,8 +974,11 @@ static int loongson_vga_pci_register(struct pci_dev *pdev,
 	} else if (pdev->device == 0x7a06) {
 		gdc_reg = &ls7a1000_dc_reg;
 		gpu_pdev = pci_get_device(0x0014, 0x7A15, NULL);
-		g_vram_base = pci_resource_start(gpu_pdev, 2);
-		g_vram_size = pci_resource_len(gpu_pdev, 2);
+		if (gpu_pdev) {
+			g_vram_base = pci_resource_start(gpu_pdev, 2);
+			g_vram_size = pci_resource_len(gpu_pdev, 2);
+			pci_dev_put(gpu_pdev);
+		}
 	} else if (pdev->device == 0x9a10) {
 		gdc_reg = &ls9a1000_dc_reg;
  	}
@@ -719,6 +1048,11 @@ retry_init:
 		goto err_pci;
 
 	adev = dev->dev_private;
+	/*
+	 * The minors, and with them the debugfs roots, exist now, so the
+	 * components registered during load can be created.
+	 */
+	loonggpu_debugfs_create_pending(adev);
 	if (adev->gmc.real_vram_size <= (32*1024*1024))
 		format = drm_format_info(DRM_FORMAT_C8);
 
