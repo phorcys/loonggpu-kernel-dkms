@@ -4,8 +4,11 @@
 #include <linux/dma-fence-array.h>
 
 #include "loonggpu.h"
+#include "loonggpu_cp.h"
 #include "loonggpu_helper.h"
 #include "loonggpu_trace.h"
+
+extern int loonggpu_vmid_handover_idle;
 
 /*
  * PASID manager
@@ -114,7 +117,7 @@ void loonggpu_pasid_free_delayed(lg_dma_resv_t *resv, unsigned int pasid)
 
 	cb = kmalloc(sizeof(*cb), GFP_KERNEL);
 	if (!cb) {
-		/* Last resort when we are OOM */
+		/* Out of memory: wait for the fences and free the pasid now. */
 		dma_fence_wait(fence, false);
 		dma_fence_put(fence);
 		loonggpu_pasid_free(pasid);
@@ -138,16 +141,58 @@ fallback:
 /*
  * VMID manager
  *
- * VMIDs are an identifier for page tables handling.
+ * A VMID names the page-directory base that an engine walks.
  */
 
 /**
- * loonggpu_vmid_had_gpu_reset - check if reset occured since last use
+ * loonggpu_vmid_note_handover - record a change of VMID owner
+ *
+ * @adev: loonggpu_device pointer
+ * @vmid: vmid that changed hands
+ * @prev_owner: fence context of the owner being replaced
+ * @new_owner: fence context of the owner taking the vmid
+ * @prev_pasid: PASID bound before the handover
+ * @new_pasid: PASID bound after it
+ * @waited: whether the new owner waited for the previous one's work
+ * @all_rings: whether every ring was waited for, not just the submitting one
+ *
+ * A vmid that changes owner while the previous owner still has work in flight
+ * faults against the new owner's page directory.  Whether the driver waited
+ * before reprogramming the base is not visible afterwards, so record it and a
+ * later fault dump can say which of the two happened.
+ */
+void loonggpu_vmid_note_handover(struct loonggpu_device *adev, unsigned vmid,
+				 u64 prev_owner, u64 new_owner,
+				 unsigned prev_pasid, unsigned new_pasid,
+				 bool waited, bool all_rings)
+{
+	typeof(adev->vmid_handover[0]) *entry;
+	unsigned slot;
+
+	if (!adev)
+		return;
+
+	slot = READ_ONCE(adev->vmid_handover_pos) % ARRAY_SIZE(adev->vmid_handover);
+	entry = &adev->vmid_handover[slot];
+	entry->ts_ns = ktime_get_ns();
+	entry->vmid = vmid;
+	entry->prev_owner = lower_32_bits(prev_owner);
+	entry->new_owner = lower_32_bits(new_owner);
+	entry->prev_pasid = prev_pasid;
+	entry->new_pasid = new_pasid;
+	entry->waited = waited;
+	entry->all_rings = all_rings;
+	/* Monotone: it doubles as the handover count the dump prints. */
+	WRITE_ONCE(adev->vmid_handover_pos, READ_ONCE(adev->vmid_handover_pos) + 1);
+}
+
+/**
+ * loonggpu_vmid_had_gpu_reset - check for a reset since the last use
  *
  * @adev: loonggpu_device pointer
  * @id: VMID structure
  *
- * Check if GPU reset occured since last use of the VMID.
+ * Check whether a GPU reset happened since this VMID was last programmed.
  */
 bool loonggpu_vmid_had_gpu_reset(struct loonggpu_device *adev,
 			       struct loonggpu_vmid *id)
@@ -157,16 +202,19 @@ bool loonggpu_vmid_had_gpu_reset(struct loonggpu_device *adev,
 }
 
 /**
- * loonggpu_vm_grab_idle - grab idle VMID
+ * loonggpu_vmid_grab_idle - grab an idle VMID
  *
- * @vm: vm to allocate id for
- * @ring: ring we want to submit job to
- * @sync: sync object where we add dependencies
+ * @vm: vm to allocate an id for
+ * @ring: ring the job is submitted on
+ * @sync: sync object the dependencies are added to
  * @idle: resulting idle VMID
  *
- * Try to find an idle VMID, if none is idle add a fence to wait to the sync
- * object. Returns -ENOMEM when we are out of memory.
+ * Find an idle VMID or, if none is idle, add a fence to wait on to the sync
+ * object.  Returns -ENOMEM when out of memory, -ENOSPC when every VMID is
+ * reserved.
  */
+extern int loonggpu_vmid_strict_idle;
+
 static int loonggpu_vmid_grab_idle(struct loonggpu_vm *vm,
 				 struct loonggpu_ring *ring,
 				 struct loonggpu_sync *sync,
@@ -185,16 +233,45 @@ static int loonggpu_vmid_grab_idle(struct loonggpu_vm *vm,
 	if (!fences)
 		return -ENOMEM;
 
-	/* Check if we have an idle VMID */
+	/* Look for an idle VMID. */
 	i = 0;
 	list_for_each_entry((*idle), &id_mgr->ids_lru, list) {
-		fences[i] = loonggpu_sync_peek_fence(&(*idle)->active, ring);
+		/*
+		 * Handing a VMID to a different VM reprograms its page-directory
+		 * base, and the ring cannot order that against work already in
+		 * the pipeline: a draw still executing when the flush packet
+		 * rewrites the register walks one VA with the new base and
+		 * faults where nothing is mapped.  The relaxation in
+		 * loonggpu_sync_peek_fence - for fences from the same ring,
+		 * "scheduled" is enough because the ring orders them - holds
+		 * only while the VMID keeps its owner.  On a handover the
+		 * previous owner's work has to have retired, so peek strictly
+		 * (ring == NULL) before reusing the VMID for another VM.
+		 */
+		struct loonggpu_ring *peek_ring = ring;
+
+		if (loonggpu_vmid_strict_idle &&
+		    (*idle)->owner != vm->entity.fence_context)
+			peek_ring = NULL;
+
+		fences[i] = loonggpu_sync_peek_fence(&(*idle)->active, peek_ring);
 		if (!fences[i])
 			break;
 		++i;
 	}
 
-	/* If we can't find a idle VMID to use, wait till one becomes available */
+	/*
+	 * Every VMID is reserved, so there is nothing to wait for.  A
+	 * dma_fence_array of zero fences trips the !num_fences WARN and
+	 * returns a fence nobody signals, so refuse the submission instead:
+	 * that is recoverable, a permanent wait is not.
+	 */
+	if (i == 0 && list_empty(&id_mgr->ids_lru)) {
+		kfree(fences);
+		return -ENOSPC;
+	}
+
+	/* No idle VMID: wait for the ones in use to be returned. */
 	if (&(*idle)->list == &id_mgr->ids_lru) {
 		u64 fence_context = adev->vm_manager.fence_context + ring->idx;
 		unsigned seqno = ++adev->vm_manager.seqno[ring->idx];
@@ -225,15 +302,18 @@ static int loonggpu_vmid_grab_idle(struct loonggpu_vm *vm,
 }
 
 /**
- * loonggpu_vm_grab_reserved - try to assign reserved VMID
+ * loonggpu_vmid_grab_reserved - try to assign the reserved VMID
  *
- * @vm: vm to allocate id for
- * @ring: ring we want to submit job to
- * @sync: sync object where we add dependencies
- * @fence: fence protecting ID from reuse
- * @job: job who wants to use the VMID
+ * @vm: vm to allocate the id for
+ * @ring: ring the job is submitted on
+ * @sync: sync object the dependencies are added to
+ * @fence: fence protecting the id from reuse
+ * @job: job that wants to use the VMID
+ * @id: resulting VMID, NULL when the caller has to wait first
  *
- * Try to assign a reserved VMID.
+ * A reserved VMID is held by its VM until the VM is destroyed, so there is no
+ * pool search here: only the flush, and the VMID's own earlier submissions,
+ * may still have to be waited for.
  */
 static int loonggpu_vmid_grab_reserved(struct loonggpu_vm *vm,
 				     struct loonggpu_ring *ring,
@@ -245,6 +325,7 @@ static int loonggpu_vmid_grab_reserved(struct loonggpu_vm *vm,
 	struct loonggpu_device *adev = ring->adev;
 	uint64_t fence_context = adev->fence_context + ring->idx;
 	struct dma_fence *updates = sync->last_vm_update;
+	struct loonggpu_ring *filter;
 	bool needs_flush = vm->use_cpu_for_update;
 	int r = 0;
 
@@ -254,6 +335,13 @@ static int loonggpu_vmid_grab_reserved(struct loonggpu_vm *vm,
 	    !dma_fence_is_later(updates, (*id)->flushed_updates))
 	    updates = NULL;
 
+	/*
+	 * Do not flush only when the page-directory base changed.  It looks
+	 * free, and it is not: a client that keeps a TLB entry to a frame that
+	 * has since been reused reads garbage commands instead of taking a
+	 * clean protection fault, and the run hangs rather than failing.  The
+	 * invalidate per submission stays.
+	 */
 	if ((*id)->owner != vm->entity.fence_context ||
 	    job->vm_pd_addr != (*id)->pd_gpu_addr ||
 	    updates || !(*id)->last_flush ||
@@ -261,9 +349,26 @@ static int loonggpu_vmid_grab_reserved(struct loonggpu_vm *vm,
 	     !dma_fence_is_signaled((*id)->last_flush))) {
 		struct dma_fence *tmp;
 
-		/* to prevent one context starved by another context */
+		/*
+		 * A base that is really about to change must wait for every
+		 * ring, not just this one.  The flush below is emitted into
+		 * this ring, so FIFO order covers the work this ring already
+		 * queued, but a VMID can be in use on another ring at the same
+		 * time (gfx and xdma both carry client work), and reprogramming
+		 * the base while that ring still executes makes its in-flight
+		 * fetches walk the new owner's page tables.  Only a real change
+		 * pays for this: a submission that keeps its VMID writes the
+		 * same base and waits for this ring alone.
+		 */
+		/* Forget the programmed base, so a retry waits again. */
 		(*id)->pd_gpu_addr = 0;
-		tmp = loonggpu_sync_peek_fence(&(*id)->active, ring);
+		filter = (loonggpu_vmid_strict_idle &&
+			  (*id)->owner != vm->entity.fence_context) ? NULL : ring;
+		tmp = loonggpu_sync_peek_fence(&(*id)->active, filter);
+		loonggpu_vmid_note_handover(adev, (unsigned)((*id) - adev->vm_manager.id_mgr.ids),
+					    (*id)->owner, vm->entity.fence_context,
+					    (*id)->pasid, job->pasid,
+					    tmp != NULL, filter == NULL);
 		if (tmp) {
 			*id = NULL;
 			r = loonggpu_sync_fence(adev, sync, tmp, false);
@@ -272,9 +377,7 @@ static int loonggpu_vmid_grab_reserved(struct loonggpu_vm *vm,
 		needs_flush = true;
 	}
 
-	/* Good we can use this VMID. Remember this submission as
-	* user of the VMID.
-	*/
+	/* This VMID is usable: remember this submission as its user. */
 	r = loonggpu_sync_fence(ring->adev, &(*id)->active, fence, false);
 	if (r)
 		return r;
@@ -288,16 +391,16 @@ static int loonggpu_vmid_grab_reserved(struct loonggpu_vm *vm,
 }
 
 /**
- * loonggpu_vm_grab_used - try to reuse a VMID
+ * loonggpu_vmid_grab_used - try to reuse a VMID
  *
- * @vm: vm to allocate id for
- * @ring: ring we want to submit job to
- * @sync: sync object where we add dependencies
- * @fence: fence protecting ID from reuse
- * @job: job who wants to use the VMID
- * @id: resulting VMID
+ * @vm: vm to allocate the id for
+ * @ring: ring the job is submitted on
+ * @sync: sync object the dependencies are added to
+ * @fence: fence protecting the id from reuse
+ * @job: job that wants to use the VMID
+ * @id: resulting VMID, NULL when this VM has none
  *
- * Try to reuse a VMID for this submission.
+ * Look for a VMID this VM already owns whose page directory matches.
  */
 static int loonggpu_vmid_grab_used(struct loonggpu_vm *vm,
 				 struct loonggpu_ring *ring,
@@ -314,7 +417,7 @@ static int loonggpu_vmid_grab_used(struct loonggpu_vm *vm,
 
 	job->vm_needs_flush = vm->use_cpu_for_update;
 
-	/* Check if we can use a VMID already assigned to this VM */
+	/* Check for a VMID already assigned to this VM. */
 	list_for_each_entry_reverse((*id), &id_mgr->ids_lru, list) {
 		bool needs_flush = vm->use_cpu_for_update;
 		struct dma_fence *flushed;
@@ -332,17 +435,19 @@ static int loonggpu_vmid_grab_used(struct loonggpu_vm *vm,
 			needs_flush = true;
 
 		flushed  = (*id)->flushed_updates;
-		if (updates && (!flushed || dma_fence_is_later(updates, flushed)))
+		/* Ordering only exists within a timeline; across contexts treat
+		 * the update as newer (conservative) instead of comparing. */
+		if (updates && (!flushed || updates->context != flushed->context ||
+				dma_fence_is_later(updates, flushed)))
 			needs_flush = true;
 
-		/* Good, we can use this VMID. Remember this submission as
-		 * user of the VMID.
-		 */
+		/* Remember this submission as a user of the VMID. */
 		r = loonggpu_sync_fence(ring->adev, &(*id)->active, fence, false);
 		if (r)
 			return r;
 
-		if (updates && (!flushed || dma_fence_is_later(updates, flushed))) {
+		if (updates && (!flushed || updates->context != flushed->context ||
+				dma_fence_is_later(updates, flushed))) {
 			dma_fence_put((*id)->flushed_updates);
 			(*id)->flushed_updates = dma_fence_get(updates);
 		}
@@ -356,15 +461,15 @@ static int loonggpu_vmid_grab_used(struct loonggpu_vm *vm,
 }
 
 /**
- * loonggpu_vm_grab_id - allocate the next free VMID
+ * loonggpu_vmid_grab - allocate the next free VMID
  *
- * @vm: vm to allocate id for
- * @ring: ring we want to submit job to
- * @sync: sync object where we add dependencies
- * @fence: fence protecting ID from reuse
- * @job: job who wants to use the VMID
+ * @vm: vm to allocate an id for
+ * @ring: ring the job is submitted on
+ * @sync: sync object the dependencies are added to
+ * @fence: fence protecting the id from reuse
+ * @job: job that wants to use the VMID
  *
- * Allocate an id for the vm, adding fences to the sync obj as necessary.
+ * Allocate an id for the vm, adding fences to the sync object as necessary.
  */
 int loonggpu_vmid_grab(struct loonggpu_vm *vm, struct loonggpu_ring *ring,
 		     struct loonggpu_sync *sync, struct dma_fence *fence,
@@ -404,6 +509,26 @@ int loonggpu_vmid_grab(struct loonggpu_vm *vm, struct loonggpu_ring *ring,
 
 			dma_fence_put(id->flushed_updates);
 			id->flushed_updates = dma_fence_get(updates);
+			/*
+			 * This VMID came off the idle list, so its register may
+			 * still describe another VM's page directory.  The
+			 * flush and its TLB invalidate stay unconditional:
+			 * skipping the invalidate when the base already
+			 * matches leaves a client translating into a buffer
+			 * the driver has since reused, and it executes garbage
+			 * commands instead of taking a clean fault.  What can
+			 * be skipped safely is the base rewrite, which
+			 * loonggpu_mmu.c omits when the register reads back as
+			 * the value it would write (loonggpu_pgd_skip).
+			 *
+			 * The previous owner's fences have signalled, but a
+			 * fence is a command-processor event: ask the CP itself
+			 * to go idle before the base is rewritten under a walk
+			 * that is still running.  Bounded and silent; a busy CP
+			 * is normal here.
+			 */
+			loonggpu_wait_cp_idle_at_boundary(adev, "vmid handover");
+
 			job->vm_needs_flush = true;
 		}
 
@@ -423,28 +548,120 @@ int loonggpu_vmid_grab(struct loonggpu_vm *vm, struct loonggpu_ring *ring,
 
 error:
 	mutex_unlock(&id_mgr->lock);
+
+	/*
+	 * Console output stays outside id_mgr->lock.  dev_info() writes to the
+	 * console synchronously and this runs once per submission, so holding
+	 * the lock across it would serialise every VMID grab behind the
+	 * console; the compute queue create/doorbell path takes the same lock.
+	 * job->vmid and job->pasid were published above, before the unlock.
+	 */
+	if (!r && loonggpu_vmid_trace)
+		dev_info(ring->adev->dev,
+			 "vmid: vm pasid=0x%x vmid=%u reserved=%d pd=0x%llx\n",
+			 job->pasid, job->vmid, !!vm->reserved_vmid,
+			 (unsigned long long)job->vm_pd_addr);
+
 	return r;
+}
+
+unsigned loonggpu_vmid_to_pasid(struct loonggpu_device *adev, unsigned vmid)
+{
+	struct loonggpu_vmid_mgr *id_mgr = &adev->vm_manager.id_mgr;
+
+	if (vmid >= id_mgr->num_ids)
+		return 0;
+	return READ_ONCE(id_mgr->ids[vmid].pasid);
 }
 
 int loonggpu_vmid_alloc_reserved(struct loonggpu_device *adev, struct loonggpu_vm *vm)
 {
 	struct loonggpu_vmid_mgr *id_mgr;
 	struct loonggpu_vmid *idle;
+	unsigned limit;
 	int r = 0;
+	int drm_vmid;
 
 	id_mgr = &adev->vm_manager.id_mgr;
 	mutex_lock(&id_mgr->lock);
 	if (vm->reserved_vmid)
 		goto unlock;
-	if (atomic_inc_return(&id_mgr->reserved_vmid_num) >
-	    LOONGGPU_VM_MAX_RESERVED_VMID) {
-		DRM_ERROR("Over limitation of reserved vmid\n");
+
+	/*
+	 * A firmware-executed compute queue needs a VMID that neither KCD nor
+	 * another DRM VM can take over while the queue is live: the firmware
+	 * learns the VMID from the page-table flush, so a recycled VMID leaves
+	 * the queue running under a page directory that is not its own.
+	 *
+	 * The DRM 1..3 / KCD 4..7 partition is sealed at init, so ask the DRM
+	 * half first.  It answers only once the CPIPE is shared, which is
+	 * exactly when a compute queue exists; everything else keeps the
+	 * least-recently-used behaviour.
+	 */
+	drm_vmid = loonggpu_cpipe_drm_alloc_vmid(adev);
+	if (drm_vmid >= 0) {
+		idle = &id_mgr->ids[drm_vmid];
+		/*
+		 * Take it only when nothing else holds it.  A VMID still in
+		 * the LRU is free, but one a graphics VM is executing in is
+		 * not: it has been reserved at VM creation, so absence from
+		 * the LRU means somebody is using it.  Give the CPIPE its bit
+		 * back and fall through to the general pool.
+		 */
+		if (!list_empty(&idle->list)) {
+			list_del_init(&idle->list);
+			vm->reserved_vmid = idle;
+			vm->reserved_vmid_from_drm = true;
+			atomic_inc(&id_mgr->reserved_vmid_num);
+			mutex_unlock(&id_mgr->lock);
+			DRM_INFO("vmid: reserved DRM vmid %d for pasid 0x%x\n",
+				 drm_vmid, vm->pasid);
+			return 0;
+		}
+		loonggpu_cpipe_drm_free_vmid(adev, drm_vmid);
+	}
+
+	/*
+	 * Two limits, and the tighter one is the pool.  The reservation cap is
+	 * larger than the pool itself, so on its own it would not fire before
+	 * ids_lru ran dry, and list_first_entry() on an empty list returns the
+	 * list head - which is not a loonggpu_vmid, and ends up as an
+	 * out-of-range index into id_mgr->ids[].
+	 *
+	 * Keep two VMIDs out of the reservation pool: a VM that does not
+	 * reserve allocates from the LRU and must always find something there.
+	 */
+	limit = min_t(unsigned, LOONGGPU_VM_MAX_RESERVED_VMID,
+		      id_mgr->num_ids > 2 ? id_mgr->num_ids - 2 : 1);
+	if (atomic_inc_return(&id_mgr->reserved_vmid_num) > limit) {
 		atomic_dec(&id_mgr->reserved_vmid_num);
-		r = -EINVAL;
+		r = -ENOENT;
 		goto unlock;
 	}
-	/* Select the first entry VMID */
-	idle = list_first_entry(&id_mgr->ids_lru, struct loonggpu_vmid, list);
+	if (list_empty(&id_mgr->ids_lru)) {
+		atomic_dec(&id_mgr->reserved_vmid_num);
+		r = -ENOSPC;
+		goto unlock;
+	}
+	/*
+	 * Prefer a vmid whose previous user has had time to drain.  One handed
+	 * out the moment it is returned can still be finishing the previous
+	 * VM's page-table walk, on a directory the new VM does not have: the
+	 * hardware reports an access to address 0 while the submission itself
+	 * is correct.  The grace period is bounded, so a pool of not-yet-drained
+	 * vmids cannot stall a new client.
+	 */
+	idle = NULL;
+	list_for_each_entry(idle, &id_mgr->ids_lru, list) {
+		if (!idle->needs_drain ||
+		    time_after(jiffies, idle->free_jiffies +
+				 msecs_to_jiffies(LOONGGPU_VMID_DRAIN_MS)))
+			break;
+	}
+	if (&idle->list == &id_mgr->ids_lru)
+		idle = list_first_entry(&id_mgr->ids_lru, struct loonggpu_vmid,
+					list);
+	idle->needs_drain = false;
 	list_del_init(&idle->list);
 	vm->reserved_vmid = idle;
 	mutex_unlock(&id_mgr->lock);
@@ -458,24 +675,36 @@ unlock:
 void loonggpu_vmid_free_reserved(struct loonggpu_device *adev, struct loonggpu_vm *vm)
 {
 	struct loonggpu_vmid_mgr *id_mgr = &adev->vm_manager.id_mgr;
+	bool from_drm;
+	int vmid;
 
 	mutex_lock(&id_mgr->lock);
 	if (vm->reserved_vmid) {
-		list_add(&vm->reserved_vmid->list,
-			&id_mgr->ids_lru);
+		vmid = (int)(vm->reserved_vmid - id_mgr->ids);
+		from_drm = vm->reserved_vmid_from_drm;
+		list_add_tail(&vm->reserved_vmid->list,
+			      &id_mgr->ids_lru);
+		vm->reserved_vmid->needs_drain = true;
+		vm->reserved_vmid->free_jiffies = jiffies;
 		vm->reserved_vmid = NULL;
+		vm->reserved_vmid_from_drm = false;
 		atomic_dec(&id_mgr->reserved_vmid_num);
+		mutex_unlock(&id_mgr->lock);
+		if (from_drm)
+			loonggpu_cpipe_drm_free_vmid(adev, vmid);
+		return;
 	}
 	mutex_unlock(&id_mgr->lock);
 }
 
 /**
- * loonggpu_vmid_reset - reset VMID to zero
+ * loonggpu_vmid_reset - forget which VM owns a VMID
  *
  * @adev: loonggpu device structure
- * @vmid: vmid number to use
+ * @vmid: VMID to reset
  *
- * Reset saved GDW, GWS and OA to force switch on next flush.
+ * Clearing the owner makes the next submission flush and reprogram the
+ * page-directory base instead of reusing the one already in the register.
  */
 void loonggpu_vmid_reset(struct loonggpu_device *adev, unsigned vmid)
 {
@@ -488,11 +717,12 @@ void loonggpu_vmid_reset(struct loonggpu_device *adev, unsigned vmid)
 }
 
 /**
- * loonggpu_vmid_reset_all - reset VMID to zero
+ * loonggpu_vmid_reset_all - forget the owner of every VMID
  *
  * @adev: loonggpu device structure
  *
- * Reset VMID to force flush on next use
+ * Forces a flush on the next use of each VMID; VMID 0 belongs to the kernel
+ * and is left alone.
  */
 void loonggpu_vmid_reset_all(struct loonggpu_device *adev)
 {
