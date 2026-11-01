@@ -1,0 +1,13 @@
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+*.symvers
+*.order
+*.ko.zst
+__pycache__/
+*.pyc
+build/
+*.o.d
+.tmp_*/
