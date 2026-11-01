@@ -33,31 +33,20 @@
 static const struct dma_fence_ops lgkcd_fence_ops;
 static atomic_t fence_seq = ATOMIC_INIT(0);
 
-/* Eviction Fence
- * Fence helper functions to deal with KCD memory eviction.
- * Big Idea - Since KCD submissions are done by user queues, a BO cannot be
- *  evicted unless all the user queues for that process are evicted.
+/*
+ * Eviction fence
  *
- * All the BOs in a process share an eviction fence. When process X wants
- * to map VRAM memory but TTM can't find enough space, TTM will attempt to
- * evict BOs from its LRU list. TTM checks if the BO is valuable to evict
- * by calling ttm_device_funcs->eviction_valuable().
+ * A KCD submission runs on a user queue, so a BO can only be evicted if every
+ * user queue of its process is evicted; all BOs of a process share one eviction
+ * fence.  When TTM is short of memory it asks
+ * ttm_device_funcs->eviction_valuable() whether a BO may be evicted: false for
+ * a BO of the faulting process, true otherwise.
  *
- * ttm_device_funcs->eviction_valuable() - will return false if the BO belongs
- *  to process X. Otherwise, it will return true to indicate BO can be
- *  evicted by TTM.
- *
- * If ttm_device_funcs->eviction_valuable returns true, then TTM will continue
- * the evcition process for that BO by calling ttm_bo_evict --> loonggpu_bo_move
- * --> loonggpu_copy_buffer(). This sets up job in GPU scheduler.
- *
- * GPU Scheduler (loongson_sched_main) - sets up a cb (fence_add_callback) to
- *  nofity when the BO is free to move. fence_add_callback --> enable_signaling
- *  --> loonggpu_lgkcd_fence.enable_signaling
- *
- * loonggpu_lgkcd_fence.enable_signaling - Start a work item that will quiesce
- * user queues and signal fence. The work item will also start another delayed
- * work item to restore BOs
+ * An evictable BO then moves through loonggpu_bo_move() and
+ * loonggpu_copy_buffer(), which queue a scheduler job and a fence callback that
+ * runs enable_signaling() once the BO is free to move.  enable_signaling()
+ * quiesces the user queues from a work item, signals the fence, and arms the
+ * delayed restore work.
  */
 
 struct loonggpu_lgkcd_fence *loonggpu_lgkcd_fence_create(u64 context,
@@ -109,12 +98,12 @@ static const char *lgkcd_fence_get_timeline_name(struct dma_fence *f)
 }
 
 /**
- * lgkcd_fence_enable_signaling - This gets called when TTM wants to evict
- *  a KCD BO and schedules a job to move the BO.
- *  If fence is already signaled return true.
- *  If fence is not signaled schedule a evict KCD process work item.
+ * lgkcd_fence_enable_signaling - called when TTM wants to evict a KCD BO
  *
- *  @f: dma_fence
+ * @f: the fence to enable signalling for
+ *
+ * Returns true when the fence is already signalled, otherwise schedules the
+ * work item that evicts the process's user queues and signals it.
  */
 static bool lgkcd_fence_enable_signaling(struct dma_fence *f)
 {
@@ -137,20 +126,17 @@ static bool lgkcd_fence_enable_signaling(struct dma_fence *f)
 }
 
 /**
- * lgkcd_fence_release - callback that fence can be freed
+ * lgkcd_fence_release - callback that the fence can be freed
  *
  * @f: dma_fence
  *
- * This function is called when the reference count becomes zero.
- * Drops the mm_struct reference and RCU schedules freeing up the fence.
+ * Called when the reference count drops to zero: drops the mm_struct reference
+ * and frees the fence through RCU.
  */
 static void lgkcd_fence_release(struct dma_fence *f)
 {
 	struct loonggpu_lgkcd_fence *fence = to_loonggpu_lgkcd_fence(f);
 
-	/* Unconditionally signal the fence. The process is getting
-	 * terminated.
-	 */
 	if (WARN_ON(!fence))
 		return; /* Not an loonggpu_lgkcd_fence */
 
@@ -159,14 +145,13 @@ static void lgkcd_fence_release(struct dma_fence *f)
 }
 
 /**
- * lgkcd_fence_check_mm - Check whether to prevent eviction of @f by @mm
+ * lgkcd_fence_check_mm - check whether @mm may evict @f
  *
  * @f: [IN] fence
  * @mm: [IN] mm that needs to be verified
  *
- * Check if @mm is same as that of the fence @f, if same return TRUE else
- * return FALSE.
- * For svm bo, which support vram overcommitment, always return FALSE.
+ * Returns true when @mm is the one the fence belongs to, false otherwise.  A
+ * fence for an SVM BO answers false: those BOs support VRAM overcommitment.
  */
 bool lgkcd_fence_check_mm(struct dma_fence *f, struct mm_struct *mm)
 {

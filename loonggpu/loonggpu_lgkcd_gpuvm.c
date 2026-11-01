@@ -46,8 +46,8 @@
 /* BO flag to indicate a KCD userptr BO */
 #define LOONGGPU_LGKCD_CREATE_USERPTR_BO	(1ULL << 63)
 /*
- * Align VRAM availability to 2MB to avoid fragmentation caused by 4K allocations in the tail 2MB
- * BO chunk
+ * Align VRAM availability to 2MB to avoid fragmentation caused by 4K
+ * allocations in the tail 2MB BO chunk.
  */
 #define VRAM_AVAILABLITY_ALIGN (1 << 21)
 
@@ -83,28 +83,25 @@ static bool kcd_mem_is_attached(struct loonggpu_vm *avm,
 }
 
 /**
- * reuse_dmamap() - Check whether adev can share the original
- * userptr BO
+ * reuse_dmamap() - can @adev share @bo_adev's userptr BO?
  *
- * If both adev and bo_adev are in direct mapping or
- * in the same iommu group, they can share the original BO.
+ * Sharing the original BO needs both devices to be directly mapped, or to sit
+ * in the same iommu group.  Neither is known here, so every userptr mapping
+ * gets its own DMA map.
  *
- * @adev: Device to which can or cannot share the original BO
- * @bo_adev: Device to which allocated BO belongs to
+ * @adev: Device that wants to map the BO
+ * @bo_adev: Device the BO was allocated on
  *
- * Return: returns true if adev can share original userptr BO,
- * false otherwise.
+ * Return: true if @adev can reuse @bo_adev's BO.
  */
 static bool reuse_dmamap(struct loonggpu_device *adev, struct loonggpu_device *bo_adev)
 {
 	return false;
-	// return (adev->ram_is_direct_mapped && bo_adev->ram_is_direct_mapped) ||
-	// 		(adev->dev->iommu_group == bo_adev->dev->iommu_group);
 }
 
-/* Set memory usage limits. Current, limits are
- *  System (TTM + userptr) memory - 15/16th System RAM
- *  TTM memory - 3/8th System RAM
+/*
+ * Memory usage limits: system (TTM plus userptr) memory is capped at 15/16 of
+ * RAM, TTM memory at the default GTT size or 3/4 of RAM, whichever is smaller.
  */
 void loonggpu_lgkcd_gpuvm_init_mem_limits(void)
 {
@@ -132,15 +129,15 @@ void loonggpu_lgkcd_reserve_system_mem(uint64_t size)
 	kcd_mem_limit.system_mem_used += size;
 }
 
-/* Estimate page table size needed to represent a given memory size
+/*
+ * Estimate page table size needed to represent a given memory size
  *
- * With 4KB pages, we need one 8 byte PTE for each 4KB of memory
- * (factor 512, >> 9). With 2MB pages, we need one 8 byte PTE for 2MB
- * of memory (factor 256K, >> 18). ROCm user mode tries to optimize
- * for 2MB pages for TLB efficiency. However, small allocations and
- * fragmented system memory still need some 4KB pages. We choose a
- * compromise that should work in most cases without reserving too
- * much memory for page tables unnecessarily (factor 16K, >> 14).
+ * With 4KB pages one 8 byte PTE covers 4KB of memory (factor 512, >> 9).  With
+ * 2MB pages one 8 byte PTE covers 2MB of memory (factor 256K, >> 18).  User
+ * mode tries to optimize for 2MB pages for TLB efficiency, but small
+ * allocations and fragmented system memory still need some 4KB pages.  A
+ * compromise that works in most cases without reserving too much memory for
+ * page tables is factor 16K, >> 14.
  */
 
 #define ESTIMATE_PT_SIZE(mem_size) max(((mem_size) >> 14), LOONGGPU_VM_RESERVED_VRAM)
@@ -150,7 +147,7 @@ void loonggpu_lgkcd_reserve_system_mem(uint64_t size)
  * of buffer.
  *
  * @adev: Device to which allocated BO belongs to
- * @size: Size of buffer, in bytes, encapsulated by B0. This should be
+ * @size: Size of buffer, in bytes, encapsulated by the BO.  This should be
  * equivalent to loonggpu_bo_size(BO)
  * @alloc_flag: Flag used in allocating a BO as noted above
  *
@@ -174,9 +171,8 @@ int loonggpu_lgkcd_reserve_mem_limit(struct loonggpu_device *adev,
 		ttm_mem_needed = size;
 	} else if (alloc_flag & KCD_IOC_ALLOC_MEM_FLAGS_VRAM) {
 		/*
-		 * Conservatively round up the allocation requirement to 2 MB
-		 * to avoid fragmentation caused by 4K allocations in the tail
-		 * 2M BO chunk.
+		 * VRAM is accounted aligned to 2 MB below, so that 4K
+		 * allocations in the tail 2M chunk do not fragment it.
 		 */
 		vram_needed = size;
 
@@ -411,8 +407,9 @@ static int loonggpu_lgkcd_remove_eviction_fence(struct loonggpu_bo *bo,
 	if (!ef)
 		return -EINVAL;
 
-	/* TODO: Instead of block before we should use the fence of the page
-	 * table update and TLB flush here directly.
+	/*
+	 * TODO: blocking here is the wrong answer; the fence of the page
+	 * table update and TLB flush should be used directly instead.
 	 */
 	replacement = dma_fence_get_stub();
 	dma_resv_replace_fences(bo->tbo.base.resv, ef->base.context,
@@ -431,7 +428,7 @@ int loonggpu_lgkcd_remove_fence_on_pt_pd_bos(struct loonggpu_bo *bo)
 	struct loonggpu_lgkcd_fence *ef;
 	int ret;
 
-	/* we can always get vm_bo from root PD bo.*/
+	/* The root PD BO always has a vm_bo for a BO that carries one. */
 	while (root->parent)
 		root = root->parent;
 
@@ -459,15 +456,16 @@ int loonggpu_lgkcd_remove_fence_on_pt_pd_bos(struct loonggpu_bo *bo)
 	return ret;
 }
 
-/* loonggpu_lgkcd_add_eviction_fence - Adds eviction fence(s) back into BO's
- *  reservation object.
+/*
+ * loonggpu_lgkcd_add_eviction_fence - add eviction fences back to a BO's
+ * reservation object.
  *
- * @bo: [IN] Add eviction fences to this BO
- * @ef_list: [IN] List of eviction fences to be added
- * @ef_count: [IN] Number of fences in ef_list.
+ * @bo: [IN] BO to add eviction fences to
+ * @ef_list: [IN] eviction fences to add
+ * @ef_count: [IN] number of fences in ef_list
  *
- * NOTE: Must call loonggpu_lgkcd_add_eviction_fence before calling this
- *  function.
+ * NOTE: pairs with loonggpu_lgkcd_remove_eviction_fence(), which takes the
+ * fences out and hands them back in @ef_list.
  */
 static void loonggpu_lgkcd_add_eviction_fence(struct loonggpu_bo *bo,
 				struct loonggpu_lgkcd_fence **ef_list,
@@ -516,7 +514,7 @@ static int loonggpu_lgkcd_bo_validate(struct loonggpu_bo *bo, uint32_t domain,
 		lg_ttm_bo_wait(&bo->tbo, false, false);
 		loonggpu_lgkcd_add_eviction_fence(bo, ef_list, ef_count);
 #else
-		/* not waitting for kcd fence */
+		/* Do not wait for the KCD fence */
 		loonggpu_bo_sync_wait(bo, LOONGGPU_SYNC_NE_OWNER, LOONGGPU_FENCE_OWNER_KCD, false, false);
 #endif
 	}
@@ -573,9 +571,10 @@ static int sync_vm_fence(struct loonggpu_device *adev, struct loonggpu_sync *syn
 {
 	int ret = loonggpu_sync_fence(adev, sync, f, false);
 
-	/* Sync objects can't handle multiple GPUs (contexts) updating
-	 * sync->last_vm_update. Fortunately we don't need it for
-	 * KCD's purposes, so we can just drop that fence.
+	/*
+	 * Sync objects cannot track several GPUs (contexts) updating
+	 * sync->last_vm_update.  KCD does not need that fence, so it is dropped
+	 * here.
 	 */
 	if (sync->last_vm_update) {
 		dma_fence_put(sync->last_vm_update);
@@ -655,7 +654,6 @@ kcd_mem_dmamap_userptr(struct kgd_mem *mem,
 	struct loonggpu_device *adev = attachment->adev;
 	struct ttm_tt *src_ttm = mem->bo->tbo.ttm;
 	struct ttm_tt *ttm = bo->tbo.ttm;
-	unsigned nents;
 	int ret;
 
 	if (WARN_ON(ttm->num_pages != src_ttm->num_pages))
@@ -674,8 +672,10 @@ kcd_mem_dmamap_userptr(struct kgd_mem *mem,
 		goto free_sg;
 
 	ret = dma_map_sg(adev->dev, ttm->sg->sgl, ttm->sg->nents, direction);
-	if (nents != ttm->sg->nents)
+	if (!ret) {
+		ret = -ENOMEM;
 		goto release_sg;
+	}
 
 	loonggpu_bo_placement_from_domain(bo, LOONGGPU_GEM_DOMAIN_GTT);
 	ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
@@ -707,7 +707,7 @@ kcd_mem_dmamap_sg_bo(struct kgd_mem *mem,
 	dma_addr_t dma_addr;
 	int ret;
 
-	/* Expect SG Table of dmapmap BO to be NULL */
+	/* The dmamap BO must not have an SG table yet */
 	if (unlikely(ttm->sg)) {
 		pr_err("SG Table of BO for peer device is UNEXPECTEDLY NON-NULL");
 		return -EINVAL;
@@ -928,14 +928,11 @@ static int kcd_mem_attach(struct loonggpu_device *adev, struct kgd_mem *mem,
 	} else if (loonggpu_ttm_tt_get_usermm(mem->bo->tbo.ttm)) {
 		/* Create an SG BO to DMA-map userptrs on other GPUs */
 		attachment[i]->type = KCD_MEM_ATT_USERPTR;
-	} else if (loonggpu_ttm_tt_get_usermm(mem->bo->tbo.ttm)) {
-		/* Create an SG BO to DMA-map userptrs on other GPUs */
-		attachment[i]->type = KCD_MEM_ATT_USERPTR;
 		ret = create_dmamap_sg_bo(adev, mem, &bo[i]);
 		if (ret)
 			goto unwind;
-	/* Handle DOORBELL BOs of peer devices and MMIO BOs of local and peer devices */
 	} else if (mem->bo->tbo.type == ttm_bo_type_sg) {
+		/* DOORBELL BO of a peer device, or an MMIO BO */
 		WARN_ONCE(!(mem->alloc_flags & KCD_IOC_ALLOC_MEM_FLAGS_DOORBELL),
 				"Handing invalid SG BO in ATTACH request");
 		attachment[i]->type = KCD_MEM_ATT_SG;
@@ -1029,10 +1026,26 @@ unwind:
 static void kcd_mem_detach(struct kcd_mem_attachment *attachment)
 {
 	struct loonggpu_bo *bo = attachment->bo_va->base.bo;
+	struct loonggpu_vm *vm = attachment->bo_va->base.vm;
+	struct loonggpu_bo *root = vm ? vm->root.base.bo : NULL;
+	bool locked = false;
 
 	pr_debug("\t remove VA 0x%llx in entry %p\n",
 			attachment->va, attachment);
+	/*
+	 * Remove the mapping with the VM root BO held: the root BO is what
+	 * serialises page-table updates, so removing it unlocked races every
+	 * update of the same VM.  Keep going if the reservation cannot be
+	 * taken, because the alternative is leaking the mapping.
+	 */
+	if (root && !loonggpu_bo_reserve(root, true))
+		locked = true;
+	else if (root)
+		dev_warn_ratelimited(attachment->adev->dev,
+				     "kcd detach: page directory reservation failed; removing the mapping unlocked\n");
 	loonggpu_vm_bo_rmv(attachment->adev, attachment->bo_va);
+	if (locked)
+		loonggpu_bo_unreserve(root);
 	lg_drm_gem_object_put(&lg_gbo_to_gem_obj(bo));
 	list_del(&attachment->list);
 	kfree(attachment);
@@ -1065,17 +1078,18 @@ static void remove_kgd_mem_from_kcd_bo_list(struct kgd_mem *mem,
 	mutex_unlock(&process_info->lock);
 }
 
-/* Initializes user pages. It registers the MMU notifier and validates
- * the userptr BO in the GTT domain.
+/*
+ * Initializes user pages.  Registers the MMU notifier and validates the userptr
+ * BO in the GTT domain.
  *
- * The BO must already be on the userptr_valid_list. Otherwise an
- * eviction and restore may happen that leaves the new BO unmapped
- * with the user mode queues running.
+ * The BO must already be on the userptr_valid_list.  Otherwise an eviction and
+ * restore may happen that leaves the new BO unmapped with the user mode queues
+ * running.
  *
- * Takes the process_info->lock to protect against concurrent restore
+ * Takes the process_info lock, which protects against concurrent restore
  * workers.
  *
- * Returns 0 for success, negative errno for errors.
+ * Return: 0 on success, negative errno on error.
  */
 static int init_user_pages(struct kgd_mem *mem, uint64_t user_addr)
 {
@@ -1551,19 +1565,14 @@ int loonggpu_lgkcd_gpuvm_set_vm_pasid(struct loonggpu_device *adev,
 				     struct loonggpu_vm *avm, u32 pasid)
 
 {
+	u32 old_pasid = avm->pasid;
 	int ret;
-
-	/* Free the original loonggpu allocated pasid,
-	 * will be replaced with kcd allocated pasid.
-	 */
-	if (avm->pasid) {
-		loonggpu_pasid_free(avm->pasid);
-		loonggpu_vm_set_pasid(adev, avm, 0);
-	}
 
 	ret = loonggpu_vm_set_pasid(adev, avm, pasid);
 	if (ret)
 		return ret;
+	if (old_pasid && old_pasid != pasid)
+		loonggpu_pasid_free(old_pasid);
 
 	return 0;
 }
@@ -1586,8 +1595,10 @@ int loonggpu_lgkcd_gpuvm_acquire_process_vm(struct loonggpu_device *adev,
 
 	/* Initialize KCD part of the VM and process info */
 	ret = init_kcd_vm(avm, process_info, ef);
-	if (ret)
+	if (ret) {
+		loonggpu_vm_quarantine_compute(adev, avm);
 		return ret;
+	}
 
 	loonggpu_vm_set_task_info(avm);
 
@@ -1757,7 +1768,7 @@ int loonggpu_lgkcd_gpuvm_alloc_memory_of_gpu(
 	struct loonggpu_bo_param bp;
 	u32 domain, alloc_domain;
 	uint64_t aligned_size;
-	u64 alloc_flags;
+	u64 alloc_flags = 0;
 	int ret;
 
 	/*
@@ -1910,6 +1921,9 @@ int loonggpu_lgkcd_gpuvm_free_memory_of_gpu(
 	int ret;
 	bool is_imported = false;
 
+	if (loonggpu_cpipe_resources_quarantined(adev))
+		return -EBUSY;
+
 	mutex_lock(&mem->lock);
 
 	/* Unpin MMIO/DOORBELL BO's that were pinned during allocation */
@@ -1973,8 +1987,9 @@ int loonggpu_lgkcd_gpuvm_free_memory_of_gpu(
 	/* Free the sync object */
 	loonggpu_sync_free(&mem->sync);
 
-	/* If the SG is not NULL, it's one we created for a doorbell or mmio
-	 * remap BO. We need to free it.
+	/*
+	 * If the SG is not NULL it is the one created for a doorbell or mmio
+	 * remap BO, and has to be freed here.
 	 */
 	if (mem->bo->tbo.sg) {
 		sg_free_table(mem->bo->tbo.sg);
@@ -2024,21 +2039,26 @@ int loonggpu_lgkcd_gpuvm_map_memory_to_gpu(
 	unsigned long bo_size;
 	bool is_invalid_userptr = false;
 
+	if (loonggpu_cpipe_resources_quarantined(adev))
+		return -EBUSY;
+
 	bo = mem->bo;
 	if (!bo) {
 		pr_err("Invalid BO when mapping memory to GPU\n");
 		return -EINVAL;
 	}
 
-	/* Make sure restore is not running concurrently. Since we
-	 * don't map invalid userptr BOs, we rely on the next restore
-	 * worker to do the mapping
-	 */
+		/*
+		 * Make sure restore is not running concurrently.  An invalid
+		 * userptr BO is not mapped here; the next restore worker maps
+		 * it instead.
+		 */
 	mutex_lock(&mem->process_info->lock);
 
-	/* Lock notifier lock. If we find an invalid userptr BO, we can be
-	 * sure that the MMU notifier is no longer running
-	 * concurrently and the queues are actually stopped
+	/*
+	 * Take the notifier lock: finding an invalid userptr BO under it means
+	 * the MMU notifier is no longer running concurrently and the queues are
+	 * actually stopped.
 	 */
 	if (loonggpu_ttm_tt_get_usermm(bo->tbo.ttm)) {
 		mutex_lock(&mem->process_info->notifier_lock);
@@ -2066,10 +2086,10 @@ int loonggpu_lgkcd_gpuvm_map_memory_to_gpu(
 	if (unlikely(ret))
 		goto out;
 
-	/* Userptr can be marked as "not invalid", but not actually be
-	 * validated yet (still in the system domain). In that case
-	 * the queues are still stopped and we can leave mapping for
-	 * the next restore worker
+	/*
+	 * Userptr can be marked as "not invalid", but not actually be validated
+	 * yet (still in the system domain).  In that case the queues are still
+	 * stopped and the mapping is left to the next restore worker.
 	 */
 	if (loonggpu_ttm_tt_get_usermm(bo->tbo.ttm) &&
 	    lg_get_bo_mem_type(bo) == TTM_PL_SYSTEM)
@@ -2144,6 +2164,9 @@ int loonggpu_lgkcd_gpuvm_unmap_memory_from_gpu(
 	struct bo_vm_reservation_context ctx;
 	int ret;
 
+	if (loonggpu_cpipe_resources_quarantined(adev))
+		return -EBUSY;
+
 	mutex_lock(&mem->lock);
 
 	ret = reserve_bo_and_cond_vms(mem, avm, BO_VM_MAPPED, &ctx);
@@ -2214,12 +2237,13 @@ int loonggpu_lgkcd_gpuvm_sync_memory(
 }
 
 /**
- * loonggpu_lgkcd_map_gtt_bo_to_gart - Map BO to GART and increment reference count
+ * loonggpu_lgkcd_map_gtt_bo_to_gart - map BO to GART and take a reference
+ *
  * @adev: Device to which allocated BO belongs
  * @bo: Buffer object to be mapped
  *
- * Before return, bo reference count is incremented. To release the reference and unpin/
- * unmap the BO, call loonggpu_lgkcd_free_gtt_mem.
+ * Before returning, the BO's reference count is incremented.  To release the
+ * reference and unpin and unmap the BO, call loonggpu_lgkcd_free_gtt_mem().
  */
 int loonggpu_lgkcd_map_gtt_bo_to_gart(struct loonggpu_device *adev, struct loonggpu_bo *bo)
 {
@@ -2261,7 +2285,8 @@ err_reserve_bo_failed:
 	return ret;
 }
 
-/** loonggpu_lgkcd_gpuvm_map_gtt_bo_to_kernel() - Map a GTT BO for kernel CPU access
+/**
+ * loonggpu_lgkcd_gpuvm_map_gtt_bo_to_kernel() - map a GTT BO for CPU access
  *
  * @mem: Buffer object to be mapped for CPU access
  * @kptr[out]: pointer in kernel CPU address space
@@ -2326,13 +2351,15 @@ bo_reserve_failed:
 	return ret;
 }
 
-/** loonggpu_lgkcd_gpuvm_map_gtt_bo_to_kernel() - Unmap a GTT BO for kernel CPU access
+/**
+ * loonggpu_lgkcd_gpuvm_unmap_gtt_bo_from_kernel() - Unmap a GTT BO for kernel
+ * CPU access
  *
  * @mem: Buffer object to be unmapped for CPU access
  *
- * Removes the kernel CPU mapping and unpins the BO. It does not restore the
- * eviction fence, so this function should only be used for cleanup before the
- * BO is destroyed.
+ * Removes the kernel CPU mapping and unpins the BO.  It does not restore the
+ * eviction fence, so this may only be used for cleanup before the BO is
+ * destroyed.
  */
 void loonggpu_lgkcd_gpuvm_unmap_gtt_bo_from_kernel(struct kgd_mem *mem)
 {
@@ -2490,8 +2517,8 @@ unlock_out:
  * cannot do any memory allocations, and cannot take any locks that
  * are held elsewhere while allocating memory.
  *
- * It doesn't do anything to the BO itself. The real work happens in
- * restore, where we get updated page addresses. This function only
+ * It doesn't do anything to the BO itself.  The real work happens in
+ * restore, which picks up the updated page addresses; this function only
  * ensures that GPU access to the BO is stopped.
  */
 int loonggpu_lgkcd_evict_userptr(struct kgd_mem *mem,
@@ -2701,7 +2728,7 @@ static int validate_invalid_user_pages(struct lgkcd_process_info *process_info)
 
 		bo = mem->bo;
 
-		/* Copy pages array and validate the BO if we got user pages */
+		/* Copy the pages array and validate the BO if pages exist */
 		if (mem->user_pages[0]) {
 			loonggpu_ttm_tt_set_user_pages(bo->tbo.ttm,
 						     mem->user_pages);
@@ -2713,21 +2740,22 @@ static int validate_invalid_user_pages(struct lgkcd_process_info *process_info)
 			}
 		}
 
-		/* Validate succeeded, now the BO owns the pages, free
-		* our copy of the pointer array. Put this BO back on
-		* the userptr_valid_list. If we need to revalidate
-		* it, we need to start from scratch.
-		*/
+		/*
+		 * Validate succeeded, so the BO owns the pages now; free the
+		 * local copy of the pointer array and put the BO back on the
+		 * userptr_valid_list.  A BO that needs revalidating starts from
+		 * scratch.
+		 */
 		kvfree(mem->user_pages);
 		mem->user_pages = NULL;
 		list_move_tail(&mem->validate_list.head,
 			       &process_info->userptr_valid_list);
 
-		/* Update mapping. If the BO was not validated
-		 * (because we couldn't get user pages), this will
-		 * clear the page table entries, which will result in
-		 * VM faults if the GPU tries to access the invalid
-		 * memory.
+		/*
+		 * Update mapping.  A BO that was not validated (because no user
+		 * pages could be obtained) has its page table entries cleared,
+		 * which results in VM faults if the GPU tries to access the
+		 * invalid memory.
 		 */
 		list_for_each_entry(attachment, &mem->attachments, list) {
 			if (!attachment->is_mapped)
@@ -2763,9 +2791,11 @@ out:
 	return ret;
 }
 
-/* Confirm that all user pages are valid while holding the notifier lock
+/*
+ * Confirm that all user pages are valid while holding the notifier lock.
  *
- * Moves valid BOs from the userptr_inval_list back to userptr_val_list.
+ * The BOs stay on the inval list; validate_invalid_user_pages() is what moves
+ * them back once their pages are known good.
  */
 static int confirm_valid_user_pages_locked(struct lgkcd_process_info *process_info)
 {
@@ -2821,9 +2851,10 @@ static void loonggpu_lgkcd_restore_userptr_worker(struct work_struct *work)
 
 	if (update_invalid_user_pages(process_info, mm))
 		goto unlock_out;
-	/* userptr_inval_list can be empty if all evicted userptr BOs
-	 * have been freed. In that case there is nothing to validate
-	 * and we can just restart the queues.
+	/*
+	 * userptr_inval_list can be empty if all evicted userptr BOs were
+	 * freed.  Then there is nothing to validate and the queues can simply
+	 * be restarted.
 	 */
 	if (!list_empty(&process_info->userptr_inval_list)) {
 		if (validate_invalid_user_pages(process_info))
@@ -3043,15 +3074,431 @@ ttm_reserve_fail:
 	return ret;
 }
 
+/*
+ * Is the faulting address present in the VM that owns @pasid?
+ *
+ * A graphics (DRM) VM has no graceful fault handler -
+ * loonggpu_vm_handle_fault() only restores pages for compute/SVM VMs - so every
+ * graphics fault falls through to "unresolvable".  A reported fault means the
+ * faulting engine waits for the host, which leaves the offending ring stalled
+ * until its job timeout parks it, and the client never gets the submission's
+ * fence.
+ *
+ * The address being present in the VM's own tree separates a stale translation
+ * (the page table entry exists, so a retry re-walks and succeeds) from a
+ * genuinely bad address (a retry would fault again immediately).
+ */
+static bool
+loonggpu_vm_fault_addr_mapped(struct loonggpu_device *adev, u32 pasid, u64 addr)
+{
+	struct loonggpu_vm *vm;
+	unsigned long flags;
+	bool mapped = false;
+
+	spin_lock_irqsave(&adev->vm_manager.pasid_lock, flags);
+	vm = idr_find(&adev->vm_manager.pasid_idr, pasid);
+	if (vm)
+		mapped = loonggpu_vm_bo_lookup_mapping(vm,
+				addr / LOONGGPU_GPU_PAGE_SIZE) != NULL;
+	spin_unlock_irqrestore(&adev->vm_manager.pasid_lock, flags);
+
+	return mapped;
+}
+
+/*
+ * Did the CP fault while fetching an indirect buffer the driver itself placed?
+ *
+ * A fault at an address inside an in-flight submission's IB range is not a
+ * client's data being touched: it is the command processor failing to fetch the
+ * command stream, i.e. the fetch used a page directory the IB does not resolve
+ * under.  That is a driver bookkeeping fault, and the answer to it lives in
+ * loonggpu_ib_schedule()'s page-directory/IB guard - but when it happens the
+ * log has to say so.
+ *
+ * Fills @ib_addr, @ib_len, @pid and @comm when the fault matches, and returns
+ * true.
+ */
+static bool loonggpu_fault_is_ib_fetch(struct loonggpu_device *adev, u32 vmid,
+				       u64 addr, u64 *ib_addr, u32 *ib_len,
+				       int *pid, const char **comm)
+{
+	unsigned int ri;
+
+	for (ri = 0; ri < LOONGGPU_MAX_RINGS; ++ri) {
+		struct loonggpu_ring *ring = adev->rings[ri];
+		u32 done;
+		int s;
+
+		if (!ring || !ring->fence_drv.initialized)
+			continue;
+		done = atomic_read(&ring->fence_drv.last_seq);
+		for (s = 0; s < LOONGGPU_RING_SUBMIT_LOG; ++s) {
+			typeof(ring->submit_log[0]) *entry =
+				&ring->submit_log[s];
+			u64 start, end;
+
+			if (!entry->seq || !entry->ib_addr || !entry->ib_len)
+				continue;
+			if ((entry->vmid & 15) != (vmid & 15))
+				continue;
+			if ((s32)(entry->seq - done) <= 0)
+				continue;
+			start = entry->ib_addr;
+			end = start + (u64)entry->ib_len * 4;
+			if (addr < start || addr >= end)
+				continue;
+			if (ib_addr)
+				*ib_addr = start;
+			if (ib_len)
+				*ib_len = entry->ib_len;
+			if (pid)
+				*pid = entry->pid;
+			if (comm)
+				*comm = entry->comm;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Is any submission of @vmid still in flight on any ring?
+ *
+ * Same walk loonggpu_mmu.c does when it prints the in-flight count, kept here
+ * so the lenient-fault knob can decide without touching the diagnostic path.
+ */
+static bool loonggpu_vmid_has_inflight(struct loonggpu_device *adev, u32 vmid)
+{
+	unsigned int ri;
+
+	for (ri = 0; ri < LOONGGPU_MAX_RINGS; ++ri) {
+		struct loonggpu_ring *ring = adev->rings[ri];
+		u32 done;
+		int s;
+
+		if (!ring || !ring->fence_drv.initialized)
+			continue;
+		done = atomic_read(&ring->fence_drv.last_seq);
+		for (s = 0; s < LOONGGPU_RING_SUBMIT_LOG; ++s) {
+			if (!ring->submit_log[s].seq)
+				continue;
+			if ((ring->submit_log[s].vmid & 15) != (vmid & 15))
+				continue;
+			if ((s32)(ring->submit_log[s].seq - done) <= 0)
+				continue;
+			return true;
+		}
+	}
+	return false;
+}
+
 int loonggpu_lgkcd_gpuvm_fault(struct loonggpu_device *adev, u32 pasid,
 			    u32 vmid, u32 node_id, uint64_t addr,
 			    u32 fault_domain)
 {
-	if (loonggpu_noretry)
-		return 0;
-	
-	return loonggpu_vm_handle_fault(adev, pasid, vmid, node_id,
-			addr, fault_domain);
+	int ret;
+
+		/*
+		 * A reported fault means the faulting engine is *waiting for
+		 * the host*: that is what LOONGGPU_LG2XX_MMU_EN_FAULT buys -
+		 * with it set the engine stalls until the ring times out, with
+		 * it clear the MMU retries internally and nothing is reported.
+		 * So the resume has to run in both modes:
+		 * loonggpu_vm_handle_fault() restores the pages and calls
+		 * loonggpu_gmc_flush_gpu_retry(), the only thing that releases
+		 * such an engine.  Skipping it turns every reported fault into
+		 * a wedge.
+		 */
+	ret = loonggpu_vm_handle_fault(adev, pasid, vmid, node_id,
+				       addr, fault_domain);
+
+		/*
+		 * Release the faulting engine instead of leaving it to its ring
+		 * timeout; loonggpu_vm_fault_addr_mapped() says why a present
+		 * mapping is worth a retry.  Only a present mapping is retried:
+		 * an address the VM never mapped keeps the unresolvable
+		 * handling, because a retry would fault again immediately.
+		 */
+	if (!ret && !loonggpu_noretry &&
+	    loonggpu_vm_fault_addr_mapped(adev, pasid, addr)) {
+		int flush_r;
+
+		dev_warn_ratelimited(adev->dev,
+				     "GPU fault on a present mapping: flushing and retrying vmid %u pasid %u addr 0x%llx domain %u\n",
+				     vmid, pasid, (unsigned long long)addr,
+				     fault_domain);
+			/*
+			 * Drop the translation the engine learned the last time
+			 * it walked this VA first: a retry only makes it walk
+			 * again, and a stale or negative entry would send it
+			 * straight back to the same fault.  Then tell the MMU
+			 * to resume the stalled access.
+			 *
+			 * Both are host commands on the shared command port and
+			 * both can fail (port busy, or the command processor
+			 * not answering while the pipe is wedged).  A failed
+			 * retry must not be reported as "handled": claim the
+			 * fault only when the engine was actually released.
+			 */
+		if (loonggpu_fault_flush_all) {
+			int all_r = loonggpu_mmu_flush_all_tlb(adev);
+
+			dev_warn_ratelimited(adev->dev,
+					     "fault_flush_all: FTLB(all) before the retry returned %d\n",
+					     all_r);
+		}
+
+		flush_r = loonggpu_gmc_flush_gpu_tlb(adev, vmid);
+		if (!flush_r) {
+			loonggpu_gmc_flush_gpu_retry(adev, vmid, fault_domain);
+			return 1;
+		}
+
+		dev_warn_ratelimited(adev->dev,
+				     "retry of the present mapping failed (flush %d); falling back to the unresolvable-fault path\n",
+				     flush_r);
+	}
+
+	if (!ret) {
+		unsigned int ri;
+
+		dev_warn_ratelimited(adev->dev,
+				     "GPU fault not resolved: pasid %u vmid %u addr 0x%llx domain %u (noretry=%d) - the faulting work will not resume\n",
+				     pasid, vmid, (unsigned long long)addr,
+				     fault_domain, loonggpu_noretry);
+
+			/*
+			 * Name the case where the CP could not fetch the
+			 * command stream itself.  Without this, an address the
+			 * VM never mapped reads like a client touching memory
+			 * it does not own, which is a different bug with a
+			 * different owner.
+			 */
+		{
+			u64 ib_addr = 0;
+			u32 ib_len = 0;
+			int ib_pid = 0;
+			const char *ib_comm = NULL;
+
+			if (loonggpu_fault_is_ib_fetch(adev, vmid, addr,
+						       &ib_addr, &ib_len,
+						       &ib_pid, &ib_comm))
+				dev_warn_ratelimited(adev->dev,
+						     "  this is an IB fetch fault: 0x%llx is inside the %u-dword IB at 0x%llx that pid %d (%s) submitted under vmid %u.  The command stream itself could not be translated, so no client buffer was read; look for a frame that installs one page directory and hands the CP an IB that only another one maps (loonggpu_ib_schedule() refuses that shape)\n",
+						     (unsigned long long)addr, ib_len,
+						     (unsigned long long)ib_addr,
+						     ib_pid, ib_comm ? ib_comm : "?",
+						     vmid);
+		}
+
+			/*
+			 * The driver has just declared that the faulting work
+			 * will never resume, so its hardware fences have to be
+			 * retired now - otherwise every waiter on a reservation
+			 * that contains one blocks forever.  Without this,
+			 * workers and the compositor sit in D state on
+			 * dma_resv_wait_timeout, reached from
+			 * ttm_bo_delayed_delete and loonggpu_bo_kmap.
+			 *
+			 * The equivalent moment is the declaration that
+			 * the work cannot resume.  Safe for a ring that is not
+			 * ready: the helper only walks the fence array under
+			 * its lock, marks unsignalled fences -ECANCELED and
+			 * writes the sync sequence.
+			 *
+			 * The graphics branch below keeps this loop even though
+			 * it no longer ends in a reset: dropping it re-opens
+			 * that D-state group whenever the faulting work turns
+			 * out not to be a drm_sched job, and so never reaches
+			 * the job timeout that would otherwise retire its ring.
+			 * The residual cost is retiring a healthy ring's fences
+			 * without a reset.
+			 */
+			/*
+			 * A graphics fault whose vmid has nothing in flight, at
+			 * an address this VM's own page tables removed
+			 * recently, is stale work rather than a broken table:
+			 * the access was already inside the memory system when
+			 * the entry went away.  loonggpu_fault_stale_lenient
+			 * gates it, and the knob's description states the
+			 * property a covering clear has to have - an
+			 * acknowledged FLUSH_ALL after the clear, no client
+			 * work left - and why no ordering can prevent this.
+			 *
+			 * Count and drop it *before* anything below declares
+			 * the device dead: force-completing every ring's fences
+			 * is destructive for the clients that are still
+			 * healthy, and a quarantine here costs a reset, an
+			 * offline device and a reboot.  The bound keeps a real
+			 * fault storm from hiding: past fault_stale_max the
+			 * fatal handling returns.
+			 */
+		if (loonggpu_fault_stale_lenient && addr &&
+		    !loonggpu_vm_fault_is_compute(adev, pasid, vmid) &&
+		    (!loonggpu_fault_stale_need_idle ||
+		     !loonggpu_vmid_has_inflight(adev, vmid)) &&
+		    (loonggpu_vm_fault_recently_cleared(adev, addr, pasid) ||
+		     loonggpu_vm_clear_window_hit(adev, pasid, addr))) {
+			unsigned int stale = (unsigned int)
+				atomic_inc_return(&adev->stale_fault_drops);
+
+			if (stale <= (unsigned int)loonggpu_fault_stale_max) {
+				dev_warn_ratelimited(adev->dev,
+						     "GPU fault at 0x%llx on vmid %u pasid %u: this VM removed that address recently and nothing of that vmid is in flight; counted and dropped, NOT quarantining (%u/%d)\n",
+						     (unsigned long long)addr, vmid,
+						     pasid, stale,
+						     loonggpu_fault_stale_max);
+				return 1;
+			}
+			dev_err_ratelimited(adev->dev,
+					    "GPU fault at 0x%llx: %u stale drops this boot, back to the fatal handling\n",
+					    (unsigned long long)addr, stale);
+		} else if (addr &&
+			   !loonggpu_vm_fault_is_compute(adev, pasid, vmid)) {
+				/*
+				 * Say which condition kept the gate shut, so
+				 * the knob is not a black box: without this the
+				 * log cannot say whether the page-table
+				 * evidence was missing or the vmid still looked
+				 * busy.
+				 */
+			dev_warn_ratelimited(adev->dev,
+					     "stale-fault gate: lenient=%d need_idle=%d idle=%d recent_clear=%d drops=%d -> fatal handling\n",
+					     loonggpu_fault_stale_lenient,
+					     loonggpu_fault_stale_need_idle,
+					     !loonggpu_vmid_has_inflight(adev, vmid),
+					     loonggpu_vm_fault_recently_cleared(adev, addr, pasid) ||
+					     loonggpu_vm_clear_window_hit(adev, pasid, addr),
+					     atomic_read(&adev->stale_fault_drops));
+		}
+
+			/*
+			 * An address-0 fault with nothing in flight asks a
+			 * different question than "whose address is wrong": no
+			 * engine is waiting on that work, so quarantining the
+			 * pipe buys nothing and costs the session, because a
+			 * quarantine costs a reset and the reset brings more
+			 * faults.
+			 *
+			 * Address 0 is never mapped (the VA floor is 1 MiB), so
+			 * this is a null address, not a stale translation.  The
+			 * test has to run before the force-completion loop
+			 * below: a fault the driver then chooses not to
+			 * quarantine would otherwise still retire every ring's
+			 * fences, cancelling the healthy clients' submissions,
+			 * compositor included.
+			 */
+		if (loonggpu_fault_addr0_lenient && addr == 0 &&
+		    !loonggpu_vmid_has_inflight(adev, vmid)) {
+			dev_warn_ratelimited(adev->dev,
+					     "GPU fault at address 0 with no in-flight submission of vmid %u: counted and dropped, NOT quarantining (fault_addr0_lenient=1)\n",
+					     vmid);
+			return 1;
+		}
+
+		for (ri = 0; ri < LOONGGPU_MAX_RINGS; ++ri) {
+			if (adev->rings[ri])
+				loonggpu_fence_driver_force_completion(adev->rings[ri], NULL);
+		}
+			/*
+			 * Tell the CPIPE code, which quarantines the pipe if
+			 * these come in a burst: an unresolvable fault leaves
+			 * the pipe unable to consume any later queue, and every
+			 * later client then faults at the same address, so
+			 * bounding it early keeps one bad submission from
+			 * taking the rest with it.
+			 *
+			 * That reasoning holds for the COMPUTE pipe, which KCD
+			 * owns and can reset.  A graphics VM has no graceful
+			 * fault handler by construction -
+			 * loonggpu_vm_handle_fault() only restores pages for
+			 * compute/SVM VMs - so every graphics fault reaches
+			 * this line, and treating each of them as fatal makes
+			 * any single client access, or one piece of stale work
+			 * running under a recycled vmid, a whole-device event:
+			 * the CPIPE is quarantined, the recovery work parks
+			 * every ring, and once xdma0 and bpipe are parked the
+			 * display path itself stops signalling fences, i.e. a
+			 * reboot after each fault.  Isolating the
+			 * offender, not the device.
+			 *
+			 * Until the offender can be cancelled per submission,
+			 * bind the graphics fault to the ring that actually
+			 * stalls: leave the CPIPE running and let the
+			 * offender's own ring be parked by its job timeout in
+			 * loonggpu_job_timedout(), so a graphics fault costs
+			 * one ring instead of the machine.  Compute/KCD faults
+			 * keep the old fatal handling, and
+			 * graphics_fault_fatal=1 restores fatal graphics handling.
+			 */
+		dev_warn_ratelimited(adev->dev,
+				     "GPU fault not resolved: graphics=%d; quarantining the pipe and scheduling recovery\n",
+				     !loonggpu_vm_fault_is_compute(adev, pasid, vmid));
+			/*
+			 * Remember who faulted, so the offender can be isolated
+			 * before the reset and not after it.
+			 *
+			 * A graphics VM has no graceful fault handler, so this
+			 * fault costs a quarantine and a reset - and the client
+			 * that caused it keeps running and submits again a
+			 * frame later.  Marking its contexts guilty makes the
+			 * next submission return -ECANCELED instead, so one bad
+			 * client costs one reset.
+			 *
+			 * The marking itself has to happen in process context:
+			 * this handler runs from the interrupt, where taking
+			 * the file list mutex is illegal.  Record the PASID
+			 * here and let loonggpu_cpipe_recovery_work() mark it.
+			 */
+		if (!loonggpu_vm_fault_is_compute(adev, pasid, vmid)) {
+			const u64 done = (u64)atomic64_read(&adev->recovery_done_ns);
+			const bool just_recovered =
+				done && (ktime_get_ns() - done) < 200000000ULL;
+
+				/*
+				 * A fault that lands while the device is being
+				 * put back together is almost always the
+				 * reset's own doing: the walks in flight were
+				 * aborted, and their interrupts are delivered
+				 * now.  They carry no address - which is why
+				 * this class always reads 0 - and they are
+				 * attributed to whatever owns the vmid by then.
+				 * Escalating each of those is what makes the
+				 * cascade self-sustaining: one fault, one
+				 * reset, another fault.
+				 *
+				 * So: do not escalate, but *do* ask for another
+				 * recovery.  Skipping both would leave a
+				 * recovery whose unpark failed without a retry:
+				 * the rings stay parked and the compositor
+				 * cannot submit at all.
+				 */
+			if (!adev->accel_working || just_recovered ||
+			    loonggpu_cpipe_recovery_pending(adev)) {
+				if (atomic_inc_return(&adev->reset_artifacts) <= 16)
+					dev_warn(adev->dev,
+						 "GPU fault during recovery (vmid %u pasid %u): reset artifact, recovery re-armed instead of escalating\n",
+						 vmid, pasid);
+				loonggpu_cpipe_schedule_recovery(adev);
+				return ret;
+			}
+		}
+
+		if (!loonggpu_vm_fault_is_compute(adev, pasid, vmid)) {
+			atomic_set(&adev->offender_pasid, pasid);
+			atomic_set(&adev->offender_vmid, vmid);
+			if (atomic_inc_return(&adev->storm_count) >= 6) {
+				atomic_set(&adev->storm_count, 0);
+				atomic_set(&adev->storm_pasid, pasid);
+				atomic_long_set(&adev->storm_until,
+						jiffies + 30 * HZ);
+				dev_warn(adev->dev,
+					 "fault storm: refusing new graphics submissions for 30 s instead of resetting again\n");
+			}
+		}
+		loonggpu_cpipe_note_unresolved_fault(adev);
+	}
+	return ret;
 }
 
 #if defined(CONFIG_DEBUG_FS)
