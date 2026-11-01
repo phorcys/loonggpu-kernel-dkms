@@ -62,7 +62,6 @@ static void init_mqd(struct mqd_manager *mm, void **mqd,
 
 	memset(m, 0, size);
 
-	/* Init mqd ... */
 	m->pasid = pasid;
 
 	*mqd = m;
@@ -78,7 +77,6 @@ static void update_mqd(struct mqd_manager *mm, void *mqd,
 
 	m = get_mqd(mqd);
 
-	/* update mqd ... */
 	m->length = q->queue_size / 4;
 	m->base_addr_lo	= lower_32_bits((uint64_t)q->queue_address);
 	m->base_addr_hi	= upper_32_bits((uint64_t)q->queue_address);
@@ -93,6 +91,8 @@ static void update_mqd(struct mqd_manager *mm, void *mqd,
 	m->cwsr_lo = lower_32_bits((uint64_t)q->ctx_save_restore_area_address);
 	m->cwsr_hi = upper_32_bits((uint64_t)q->ctx_save_restore_area_address);
 	m->cwsr_size = q->ctx_save_restore_area_size;
+	kcd_abi_trace_mqd("UPDATE_MQD", m,
+			  sizeof(*m) / sizeof(uint32_t));
 }
 
 static void restore_mqd(struct mqd_manager *mm, void **mqd,

@@ -34,17 +34,26 @@
 
 static uint32_t kcd_kq_get_wptr(struct kernel_queue *kq)
 {
-	return kq->mqd_mgr->dev->kcd2kgd->hiq_mqd_get_wptr(kq->dev->adev);
-}
+	uint32_t wptr = 0;
 
-static void kcd_kq_set_wptr(struct kernel_queue *kq, uint32_t wptr_offset)
-{
-	kq->mqd_mgr->dev->kcd2kgd->hiq_mqd_set_wptr(kq->dev->adev, wptr_offset);
+	if (loonggpu_cpipe_control_lock(kq->dev->adev,
+					 LOONGGPU_CPIPE_OWNER_KCD))
+		return 0;
+	wptr = kq->mqd_mgr->dev->kcd2kgd->hiq_mqd_get_wptr(kq->dev->adev);
+	loonggpu_cpipe_control_unlock(kq->dev->adev);
+	return wptr;
 }
 
 static uint32_t kcd_kq_get_rptr(struct kernel_queue *kq)
 {
-	return kq->mqd_mgr->dev->kcd2kgd->hiq_mqd_get_rptr(kq->dev->adev);
+	uint32_t rptr = 0;
+
+	if (loonggpu_cpipe_control_lock(kq->dev->adev,
+					 LOONGGPU_CPIPE_OWNER_KCD))
+		return 0;
+	rptr = kq->mqd_mgr->dev->kcd2kgd->hiq_mqd_get_rptr(kq->dev->adev);
+	loonggpu_cpipe_control_unlock(kq->dev->adev);
+	return rptr;
 }
 
 
@@ -128,20 +137,30 @@ static bool kq_initialize(struct kernel_queue *kq, struct kcd_node *dev,
 		pr_debug("Assigning hiq to hqd\n");
 		kq->queue->pipe = KCD_CIK_HIQ_PIPE;
 		kq->queue->queue = KCD_CIK_HIQ_QUEUE;
-		kq->mqd_mgr->load_mqd(kq->mqd_mgr, kq->queue->mqd,
+		retval = kq->mqd_mgr->load_mqd(kq->mqd_mgr, kq->queue->mqd,
 				kq->queue->pipe, kq->queue->queue,
 				&kq->queue->properties, NULL);
+		if (retval) {
+			pr_err("Failed to load HIQ MQD: %d\n", retval);
+			if (retval == -ETIMEDOUT)
+				return false;
+			goto err_load_mqd;
+		}
 	}
 
 	print_queue(kq->queue);
 
 	return true;
+err_load_mqd:
+	kq->mqd_mgr->free_mqd(kq->mqd_mgr, kq->queue->mqd,
+				  kq->queue->mqd_mem_obj);
 err_allocate_mqd:
 	uninit_queue(kq->queue);
 err_init_queue:
 	kcd_gtt_sa_free(dev, kq->pq);
 err_pq_allocate_vidmem:
-	kcd_release_kernel_doorbell(dev->kcd, prop.doorbell_ptr);
+	if (dev->kcd->has_doorbells)
+		kcd_release_kernel_doorbell(dev->kcd, prop.doorbell_ptr);
 err_get_kernel_doorbell:
 	return false;
 
@@ -150,13 +169,26 @@ err_get_kernel_doorbell:
 /* Uninitialize a kernel queue and free all its memory usages. */
 static void kq_uninitialize(struct kernel_queue *kq, bool hanging)
 {
-	if (kq->queue->properties.type == KCD_QUEUE_TYPE_HIQ && !hanging)
-		kq->mqd_mgr->destroy_mqd(kq->mqd_mgr,
+	int r;
+
+	/* Without a CPIPE reset, freeing a possibly-live HIQ is unsafe. */
+	if (hanging) {
+		pr_err("Retaining HIQ resources after an unreset CPIPE hang\n");
+		loonggpu_cpipe_quarantine_resources(kq->dev->adev);
+		return;
+	}
+	if (kq->queue->properties.type == KCD_QUEUE_TYPE_HIQ) {
+		r = kq->mqd_mgr->destroy_mqd(kq->mqd_mgr,
 					kq->queue->mqd,
 					KCD_PREEMPT_TYPE_WAVEFRONT_RESET,
 					KCD_UNMAP_LATENCY_MS,
 					kq->queue->pipe,
 					kq->queue->queue);
+		if (r) {
+			pr_err("Failed to destroy HIQ MQD: %d\n", r);
+			return;
+		}
+	}
 
 	kq->mqd_mgr->free_mqd(kq->mqd_mgr, kq->queue->mqd,
 				kq->queue->mqd_mem_obj);
@@ -169,18 +201,19 @@ static void kq_uninitialize(struct kernel_queue *kq, bool hanging)
 }
 
 int kq_acquire_packet_buffer(struct kernel_queue *kq,
-		size_t packet_size_in_dwords, unsigned int **buffer_ptr)
+		size_t packet_size_in_dwords, unsigned int **buffer_ptr,
+		bool control)
 {
 	size_t available_size;
 	size_t queue_size_dwords;
 	uint32_t wptr, rptr;
 	unsigned int *queue_address;
+	int r;
 	int timeout = 10 * 100; /* 10 seconds */
 
-	/* When rptr == wptr, the buffer is empty.
-	 * When rptr == wptr + 1, the buffer is full.
-	 * It is always rptr that advances to the position of wptr, rather than
-	 * the opposite. So we can only use up to queue_size_dwords - 1 dwords.
+	/* When rptr == wptr the buffer is empty; when rptr == wptr + 1 it is
+	 * full.  rptr advances towards wptr and never the other way round, so
+	 * only queue_size_dwords - 1 dwords can be used.
 	 */
 	rptr = kcd_kq_get_rptr(kq);
 	wptr = kq->pending_wptr;
@@ -194,13 +227,8 @@ int kq_acquire_packet_buffer(struct kernel_queue *kq,
 	available_size = (rptr + queue_size_dwords - 1 - wptr) %
 							queue_size_dwords;
 
-	if (packet_size_in_dwords > available_size) {
-		/*
-		 * make sure calling functions know
-		 * acquire_packet_buffer() failed
-		 */
+	if (packet_size_in_dwords > available_size)
 		goto err_no_space;
-	}
 
 	if (wptr + packet_size_in_dwords >= queue_size_dwords) {
 		/* fill nops, roll back and start at position 0 */
@@ -214,7 +242,13 @@ int kq_acquire_packet_buffer(struct kernel_queue *kq,
 		 */
 		if (packet_size_in_dwords >= rptr) {
 			kq->pending_wptr = wptr;
-			kq_submit_packet(kq);
+			r = control ? kq_submit_control_packet(kq) :
+				      kq_submit_packet(kq);
+			if (r) {
+				kq_rollback_packet(kq);
+				*buffer_ptr = NULL;
+				return r;
+			}
 			while (1) {
 				rptr = kcd_kq_get_rptr(kq);
 				if (packet_size_in_dwords < rptr || rptr == wptr)
@@ -239,8 +273,10 @@ err_no_space:
 	return -ENOMEM;
 }
 
-void kq_submit_packet(struct kernel_queue *kq)
+static int kq_submit_packet_locked(struct kernel_queue *kq, bool control)
 {
+	int r;
+
 #ifdef DEBUG
 	int i;
 	int ks = kq->queue->properties.queue_size / 4;
@@ -254,10 +290,31 @@ void kq_submit_packet(struct kernel_queue *kq)
 	}
 	pr_info("pkg_end\n");
 #endif
-	kcd_kq_set_wptr(kq, kq->pending_wptr);
+	if (control)
+		r = loonggpu_cpipe_control_lock(kq->dev->adev,
+						 LOONGGPU_CPIPE_OWNER_KCD);
+	else
+		r = loonggpu_cpipe_submit_lock(kq->dev->adev,
+					       LOONGGPU_CPIPE_OWNER_KCD);
+	if (r)
+		return r;
+	kq->mqd_mgr->dev->kcd2kgd->hiq_mqd_set_wptr(kq->dev->adev,
+						      kq->pending_wptr);
 	if (kq->dev->kcd->has_doorbells)
 		write_kernel_doorbell64(kq->queue->properties.doorbell_ptr,
 					kq->pending_wptr);
+	loonggpu_cpipe_control_unlock(kq->dev->adev);
+	return 0;
+}
+
+int kq_submit_packet(struct kernel_queue *kq)
+{
+	return kq_submit_packet_locked(kq, false);
+}
+
+int kq_submit_control_packet(struct kernel_queue *kq)
+{
+	return kq_submit_packet_locked(kq, true);
 }
 
 void kq_rollback_packet(struct kernel_queue *kq)
@@ -305,7 +362,7 @@ static __attribute__((unused)) void test_kq(struct kcd_node *dev)
 		return;
 	}
 
-	retval = kq_acquire_packet_buffer(kq, 5, &buffer);
+	retval = kq_acquire_packet_buffer(kq, 5, &buffer, false);
 	if (unlikely(retval != 0)) {
 		pr_err("  Failed to acquire packet buffer\n");
 		pr_err("Kernel queue test failed\n");
@@ -313,9 +370,9 @@ static __attribute__((unused)) void test_kq(struct kcd_node *dev)
 	}
 	for (i = 0; i < 5; i++)
 		buffer[i] = kq->nop_packet;
-	kq_submit_packet(kq);
+	retval = kq_submit_packet(kq);
+	if (retval)
+		pr_err("Failed to submit kernel queue test packet: %d\n", retval);
 
 	pr_err("Ending kernel queue test\n");
 }
-
-

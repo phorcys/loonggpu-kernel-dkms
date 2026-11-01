@@ -120,26 +120,18 @@ static void kcd_sdma_activity_worker(struct work_struct *work)
 	if (!dqm || !qpd)
 		return;
 	/*
-	 * Total SDMA activity is current SDMA activity + past SDMA activity
-	 * Past SDMA count is stored in pdd.
-	 * To get the current activity counters for all active SDMA queues,
-	 * we loop over all SDMA queues and get their counts from user-space.
+	 * Total SDMA activity is the current SDMA activity plus the past
+	 * activity counted in pdd.  The current counters of all active SDMA
+	 * queues come from user space, and get_user() cannot be called with
+	 * dqm_lock held (circular lock dependency), so:
 	 *
-	 * We cannot call get_user() with dqm_lock held as it can cause
-	 * a circular lock dependency situation. To read the SDMA stats,
-	 * we need to do the following:
-	 *
-	 * 1. Create a temporary list of SDMA queue nodes from the qpd->queues_list,
-	 *    with dqm_lock/dqm_unlock().
-	 * 2. Call get_user() for each node in temporary list without dqm_lock.
-	 *    Save the SDMA count for each node and also add the count to the total
-	 *    SDMA count counter.
-	 *    Its possible, during this step, a few SDMA queue nodes got deleted
-	 *    from the qpd->queues_list.
-	 * 3. Do a second pass over qpd->queues_list to check if any nodes got deleted.
-	 *    If any node got deleted, its SDMA count would be captured in the sdma
-	 *    past activity counter. So subtract the SDMA counter stored in step 2
-	 *    for this node from the total SDMA count.
+	 * 1. Copy the SDMA queue nodes of qpd->queues_list into a temporary
+	 *    list, with dqm_lock/dqm_unlock().
+	 * 2. Call get_user() for each node of that list without the lock,
+	 *    accumulating the total.  A node may be deleted meanwhile.
+	 * 3. Walk qpd->queues_list again to find the nodes that went away:
+	 *    their count is already in the past activity counter, so subtract
+	 *    the value saved in step 2.
 	 */
 	INIT_LIST_HEAD(&sdma_q_list.list);
 
@@ -312,7 +304,7 @@ void kcd_procfs_init(void)
 				   &kcd_device->kobj, "proc");
 	if (ret) {
 		pr_warn("Could not create procfs proc folder");
-		/* If we fail to create the procfs, clean up */
+		/* Clean up if procfs creation failed. */
 		kcd_procfs_shutdown();
 	}
 }
@@ -653,10 +645,9 @@ static void kcd_process_free_gpuvm(struct kgd_mem *mem,
 }
 
 /* kcd_process_alloc_gpuvm - Allocate GPU VM for the KCD process
- *	This function should be only called right after the process
- *	is created and when kcd_processes_mutex is still being held
- *	to avoid concurrency. Because of that exclusiveness, we do
- *	not need to take p->mutex.
+ *	This must only be called right after the process is created, while
+ *	kcd_processes_mutex is still held to avoid concurrency.  That
+ *	exclusiveness makes p->mutex unnecessary here.
  */
 static int kcd_process_alloc_gpuvm(struct kcd_process_device *pdd,
 				   uint64_t gpu_va, uint32_t size,
@@ -999,15 +990,23 @@ static void kcd_process_remove_sysfs(struct kcd_process *p)
 	p->kobj = NULL;
 }
 
-/* No process locking is needed in this function, because the process
- * is not findable any more. We must assume that no other thread is
- * using it any more, otherwise we couldn't safely free the process
- * structure in the end.
+/* No process locking is needed here: the process is no longer findable, and
+ * nothing else may use it, or the structure could not be freed safely.
  */
 static void kcd_process_wq_release(struct work_struct *work)
 {
 	struct kcd_process *p = container_of(work, struct kcd_process,
 					     release_work);
+	int i;
+
+	for (i = 0; i < p->n_pdds; i++) {
+		if (p->pdds[i] &&
+		    loonggpu_cpipe_resources_quarantined(p->pdds[i]->dev->adev)) {
+			pr_err("Retaining process %d GPU resources after unreset CPIPE hang\n",
+			       p->pasid);
+			return;
+		}
+	}
 
 	kcd_process_dequeue_from_all_devices(p);
 	pqm_uninit(&p->pqm);
@@ -1149,10 +1148,8 @@ static const struct mmu_notifier_ops kcd_process_mmu_notifier_ops = {
 };
 
 /*
- * This code handles the case when driver is being unloaded before all
- * mm_struct are released.  We need to safely free the kcd_process and
- * avoid race conditions with mmu_notifier that might try to free them.
- *
+ * Driver unload while mm_structs are still alive: the kcd_process structures
+ * have to be freed without racing an mmu_notifier that would free them too.
  */
 void kcd_cleanup_processes(void)
 {
@@ -1478,6 +1475,7 @@ err_set_pasid:
 err_init_cwsr:
 	pdd->drm_priv = NULL;
 	loonggpu_lgkcd_gpuvm_destroy_cb(dev->adev, avm);
+	loonggpu_vm_quarantine_compute(dev->adev, avm);
 
 	return ret;
 }
@@ -1668,9 +1666,9 @@ int kcd_process_evict_queues(struct kcd_process *p, uint32_t trigger)
 
 		r = pdd->dev->dqm->ops.evict_process_queues(pdd->dev->dqm,
 							    &pdd->qpd);
-		/* evict return -EIO if HWS is hang or asic is resetting, in this case
-		 * we would like to set all the queues to be in evicted state to prevent
-		 * them been add back since they actually not be saved right now.
+		/* Evict returns -EIO when HWS is hung or the ASIC is resetting.
+		 * The queues are marked evicted anyway so they cannot be added
+		 * back: their state was not saved.
 		 */
 		if (r && r != -EIO) {
 			pr_err("Failed to evict process queues\n");
@@ -1763,6 +1761,13 @@ static void evict_process_worker(struct work_struct *work)
 	 * lifetime of this thread, kcd_process p will be valid
 	 */
 	p = container_of(dwork, struct kcd_process, eviction_work);
+	/* p->ef is cleared by every path that signals it (restore, suspend, a
+	 * previous eviction), so it has to be checked before use. */
+	if (!p->ef) {
+		pr_debug("Eviction worker without eviction fence, pasid 0x%x\n",
+			 p->pasid);
+		return;
+	}
 	WARN_ONCE(p->last_eviction_seqno != p->ef->seqno,
 		  "Eviction fence mismatch\n");
 
@@ -1846,9 +1851,11 @@ void kcd_suspend_all_processes(void)
 
 		if (kcd_process_evict_queues(p, KCD_QUEUE_EVICTION_TRIGGER_SUSPEND))
 			pr_err("Failed to suspend process 0x%x\n", p->pasid);
-		dma_fence_signal(p->ef);
-		dma_fence_put(p->ef);
-		p->ef = NULL;
+		if (p->ef) {
+			dma_fence_signal(p->ef);
+			dma_fence_put(p->ef);
+			p->ef = NULL;
+		}
 	}
 	srcu_read_unlock(&kcd_processes_srcu, idx);
 }
@@ -1870,11 +1877,11 @@ int kcd_resume_all_processes(void)
 	return ret;
 }
 
-void kcd_flush_tlb(struct kcd_process_device *pdd, enum TLB_FLUSH_TYPE type)
+int kcd_flush_tlb(struct kcd_process_device *pdd, enum TLB_FLUSH_TYPE type)
 {
 	struct kcd_node *dev = pdd->dev;
 
-	loonggpu_lgkcd_flush_gpu_tlb_pasid(
+	return loonggpu_lgkcd_flush_gpu_tlb_pasid(
 			dev->adev, pdd->process->pasid, type);
 }
 

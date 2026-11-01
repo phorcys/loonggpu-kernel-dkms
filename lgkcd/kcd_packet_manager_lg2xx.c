@@ -25,6 +25,7 @@
 #include "kcd_kernel_queue.h"
 #include "kcd_device_queue_manager.h"
 #include "kcd_pm_headers_lg2xx.h"
+#include "kcd_priv.h"
 
 static int pm_map_process(struct packet_manager *pm,
 		uint32_t *buffer, struct qcm_process_device *qpd)
@@ -37,7 +38,6 @@ static int pm_map_process(struct packet_manager *pm,
 	packet = (struct pm_map_process *)buffer;
 	memset(buffer, 0, sizeof(struct pm_map_process));
 
-	/* TODO : Build packet */
 	packet->cmd32 = LG2XX_SCMD32(LG2XX_SCMD32_OP_MAP_PROCESS, 0);
 	packet->pasid = pdd->process->pasid;
 	packet->pgd_base_addr_lo =
@@ -45,14 +45,17 @@ static int pm_map_process(struct packet_manager *pm,
 	packet->pgd_base_addr_hi =
 			upper_32_bits(vm_page_table_base_addr);
 
-	if (pdd->dev->adev->family_type < CHIP_LG210)
+	if (pdd->dev->adev->family_type < CHIP_LG210) {
+		kcd_abi_trace_packet("MAP_PROCESS", packet, sizeof(*packet) / sizeof(u32));
 		return 0;
+	}
 
 	packet->tba_lo = lower_32_bits(qpd->tba_addr);
 	packet->tba_hi = upper_32_bits(qpd->tba_addr);
 	packet->tma_lo = lower_32_bits(qpd->tma_addr);
 	packet->tma_hi = upper_32_bits(qpd->tma_addr);
 	packet->dbg_flags = pdd->process->debugger_process ? 0x1 : 0;
+	kcd_abi_trace_packet("MAP_PROCESS", packet, sizeof(*packet) / sizeof(u32));
 
 	return 0;
 }
@@ -66,6 +69,7 @@ static int pm_map_queues(struct packet_manager *pm, uint32_t *buffer,
 
 	packet->cmd32 = LG2XX_SCMD32(LG2XX_SCMD32_OP_MAP_QUEUE, 0);
 	packet->mqd = *((struct lg2xx_mqd *)q->mqd);
+	kcd_abi_trace_packet("MAP_QUEUE", packet, sizeof(*packet) / sizeof(u32));
 
 	return 0;
 }
@@ -95,6 +99,8 @@ static int pm_unmap_queues(struct packet_manager *pm, uint32_t *buffer,
 		return -EINVAL;
 	}
 
+	kcd_abi_trace_packet("UNMAP_QUEUE", packet, sizeof(*packet) / sizeof(u32));
+
 	return 0;
 
 }
@@ -112,6 +118,7 @@ static int pm_query_status(struct packet_manager *pm, uint32_t *buffer,
 	packet->addr_lo = lower_32_bits((uint64_t)fence_address);
 	packet->data_hi = upper_32_bits((uint64_t)fence_value);
 	packet->data_lo = lower_32_bits((uint64_t)fence_value);
+	kcd_abi_trace_packet("WB64", packet, sizeof(*packet) / sizeof(u32));
 
 	return 0;
 }
@@ -127,6 +134,7 @@ static int pm_submit_one_queue(struct packet_manager *pm, uint32_t *buffer,
 	packet->cmd32 = LG2XX_SCMD32(LG2XX_SCMD32_OP_DOORBELL, 0);
 	packet->pasid = pasid;
 	packet->queue_id = queue_id;
+	kcd_abi_trace_packet("DOORBELL", packet, sizeof(*packet) / sizeof(u32));
 
 	return 0;
 }

@@ -393,9 +393,8 @@ static void svm_range_bo_release(struct kref *kref)
 	}
 	spin_unlock(&svm_bo->list_lock);
 	if (!dma_fence_is_signaled(&svm_bo->eviction_fence->base)) {
-		/* We're not in the eviction worker.
-		 * Signal the fence and synchronize with any
-		 * pending eviction work.
+		/* Not in the eviction worker: signal the fence and synchronize
+		 * with any pending eviction work.
 		 */
 		dma_fence_signal(&svm_bo->eviction_fence->base);
 		cancel_work_sync(&svm_bo->eviction_work);
@@ -443,7 +442,7 @@ svm_range_validate_svm_bo(struct kcd_node *node, struct svm_range *prange)
 		return false;
 	}
 	if (prange->ttm_res) {
-		/* We still have a reference, all is well */
+		/* A reference is still held, all is well. */
 		mutex_unlock(&prange->lock);
 		return true;
 	}
@@ -466,9 +465,7 @@ svm_range_validate_svm_bo(struct kcd_node *node, struct svm_range *prange)
 		if (READ_ONCE(prange->svm_bo->evicting)) {
 			struct dma_fence *f;
 			struct svm_range_bo *svm_bo;
-			/* The BO is getting evicted,
-			 * we need to get a new one
-			 */
+			/* The BO is being evicted; a new one is needed. */
 			mutex_unlock(&prange->lock);
 			svm_bo = prange->svm_bo;
 			f = dma_fence_get(&svm_bo->eviction_fence->base);
@@ -479,9 +476,7 @@ svm_range_validate_svm_bo(struct kcd_node *node, struct svm_range *prange)
 			dma_fence_wait(f, false);
 			dma_fence_put(f);
 		} else {
-			/* The BO was still around and we got
-			 * a new reference to it
-			 */
+			/* The BO was still around and a new reference was taken. */
 			mutex_unlock(&prange->lock);
 			pr_debug("reuse old bo svms 0x%p [0x%lx 0x%lx]\n",
 				 prange->svms, prange->start, prange->last);
@@ -494,10 +489,10 @@ svm_range_validate_svm_bo(struct kcd_node *node, struct svm_range *prange)
 		mutex_unlock(&prange->lock);
 	}
 
-	/* We need a new svm_bo. Spin-loop to wait for concurrent
-	 * svm_range_bo_release to finish removing this range from
-	 * its range list. After this, it is safe to reuse the
-	 * svm_bo pointer and svm_bo_list head.
+	/* A new svm_bo is needed.  Spin-loop until a concurrent
+	 * svm_range_bo_release has removed this range from its range list;
+	 * after that the svm_bo pointer and the svm_bo_list head can be
+	 * reused safely.
 	 */
 	while (!list_empty_careful(&prange->svm_bo_list))
 		;
@@ -1258,7 +1253,9 @@ svm_range_unmap_from_gpus(struct svm_range *prange, unsigned long start,
 			if (r)
 				break;
 		}
-		kcd_flush_tlb(pdd, TLB_FLUSH_HEAVYWEIGHT);
+		r = kcd_flush_tlb(pdd, TLB_FLUSH_HEAVYWEIGHT);
+		if (r)
+			break;
 	}
 
 	return r;
@@ -1311,9 +1308,9 @@ svm_range_map_to_gpu(struct kcd_process_device *pdd, struct svm_range *prange,
 			 (last_domain == SVM_RANGE_VRAM_DOMAIN) ? 1 : 0,
 			 pte_flags);
 
-		/* For dGPU mode, we use same vm_manager to allocate VRAM for
-		 * different memory partition based on fpfn/lpfn, we should use
-		 * same vm_manager.vram_base_offset regardless memory partition.
+		/* In dGPU mode one vm_manager allocates VRAM for different memory
+		 * partitions based on fpfn/lpfn, so its vram_base_offset applies
+		 * regardless of the partition.
 		 */
 		r = loonggpu_vm_bo_update_mapping(adev, NULL, dma_addr, vm,
 					   last_start, prange->start + i,
@@ -1395,7 +1392,9 @@ svm_range_map_to_gpus(struct svm_range *prange, unsigned long offset,
 			}
 		}
 
-		kcd_flush_tlb(pdd, TLB_FLUSH_LEGACY);
+		r = kcd_flush_tlb(pdd, TLB_FLUSH_LEGACY);
+		if (r)
+			break;
 	}
 
 	return r;
@@ -2858,9 +2857,9 @@ retry_write_locked:
 		pr_debug("failed to find prange svms 0x%p address [0x%llx]\n",
 			 svms, addr);
 		if (!write_locked) {
-			/* Need the write lock to create new range with MMU notifier.
-			 * Also flush pending deferred work to make sure the interval
-			 * tree is up to date before we add a new range
+			/* Creating a range through the MMU notifier needs the write
+			 * lock, and pending deferred work has to be flushed so the
+			 * interval tree is up to date before the new range is added.
 			 */
 			mutex_unlock(&svms->lock);
 			mmap_read_unlock(mm);
@@ -2897,8 +2896,8 @@ retry_write_locked:
 		goto out_unlock_range;
 	}
 
-	/* __do_munmap removed VMA, return success as we are handling stale
-	 * retry fault.
+	/* __do_munmap removed the VMA; return success, since this handles a
+	 * stale retry fault.
 	 */
 	vma = vma_lookup(mm, addr << PAGE_SHIFT);
 	if (!vma) {
@@ -3465,10 +3464,10 @@ svm_range_set_attr(struct kcd_process *p, struct mm_struct *mm,
 	}
 
 	mmap_write_downgrade(mm);
-	/* Trigger migrations and revalidate and map to GPUs as needed. If
-	 * this fails we may be left with partially completed actions. There
-	 * is no clean way of rolling back to the previous state in such a
-	 * case because the rollback wouldn't be guaranteed to work either.
+	/* Trigger migrations, revalidate and map to the GPUs as needed.  If
+	 * this fails the actions may be left partially completed, and there is
+	 * no clean way back to the previous state: the rollback would not be
+	 * guaranteed to work either.
 	 */
 	list_for_each_entry(prange, &update_list, update_list) {
 		bool migrated;
@@ -3547,10 +3546,10 @@ svm_range_get_attr(struct kcd_process *p, struct mm_struct *mm,
 		 start + size - 1, nattr);
 
 	/* Flush pending deferred work to avoid racing with deferred actions from
-	 * previous memory map changes (e.g. munmap). Concurrent memory map changes
-	 * can still race with get_attr because we don't hold the mmap lock. But that
-	 * would be a race condition in the application anyway, and undefined
-	 * behaviour is acceptable in that case.
+	 * previous memory map changes (e.g. munmap).  Concurrent memory map
+	 * changes can still race with get_attr, because the mmap lock is not
+	 * held; that would be a race in the application anyway, and undefined
+	 * behaviour is acceptable there.
 	 */
 	flush_work(&p->svms.deferred_list_work);
 
@@ -3771,7 +3770,7 @@ svm_ioctl(struct kcd_process *p, enum kcd_ioctl_svm_op op, uint64_t start,
 		r = svm_range_get_attr(p, mm, start, size, nattrs, attrs);
 		break;
 	default:
-		r = EINVAL;
+		r = -EINVAL;
 		break;
 	}
 

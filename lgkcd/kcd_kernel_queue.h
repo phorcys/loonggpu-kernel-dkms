@@ -38,16 +38,16 @@
  *
  * kq_submit_packet: Update the write pointer and doorbell of a kernel queue.
  *
- * kq_rollback_packet: This routine is called if we failed to build an acquired
- * packet for some reason. It just overwrites the pending wptr with the current
- * one
+ * kq_rollback_packet: Called when an acquired packet cannot be built after
+ * all; it restores the pending write pointer to the current one.
  *
  */
 
 int kq_acquire_packet_buffer(struct kernel_queue *kq,
 				size_t packet_size_in_dwords,
-				unsigned int **buffer_ptr);
-void kq_submit_packet(struct kernel_queue *kq);
+				unsigned int **buffer_ptr, bool control);
+int kq_submit_packet(struct kernel_queue *kq);
+int kq_submit_control_packet(struct kernel_queue *kq);
 void kq_rollback_packet(struct kernel_queue *kq);
 
 

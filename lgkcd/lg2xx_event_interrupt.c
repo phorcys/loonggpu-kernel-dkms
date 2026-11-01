@@ -25,6 +25,7 @@
 #include "loonggpu_lgkcd.h"
 #include "kcd_smi_events.h"
 #include "kcd_debug.h"
+#include "loonggpu_ids.h"
 
 struct lg2xx_ih_ring_entry {
 	union {
@@ -50,10 +51,30 @@ static bool lg2xx_event_interrupt_isr(struct kcd_node *dev,
 	const struct lg2xx_ih_ring_entry *ihre =
 			(const struct lg2xx_ih_ring_entry *)ih_ring_entry;
 
+	/*
+	 * A CPIPE IV arriving here is the only positive proof that the
+	 * attribution above it is not dropping every interrupt.  Gated by the
+	 * kcd_abi_trace parameter.
+	 */
+	if (unlikely(kcd_abi_trace) &&
+	    ihre->bitfields0.source_id == LOONGGPU_LG200_SRCID_CPIPE)
+		pr_info_ratelimited("kcd-abi CPIPE ISR reached: pasid=%u vmid=%u ctx=0x%x\n",
+				    ihre->bitfields0.pasid,
+				    ihre->bitfields0.vmid,
+				    ihre->data2);
+
+	/*
+	 * MMU page faults are admitted in both retry modes: with retry enabled
+	 * they take the graceful restore-and-retry path, and with retry
+	 * disabled they still have to be seen, because a fault that reaches no
+	 * handler leaves the faulting engine waiting until its job times out
+	 * with nothing in the log to say why.  The handler decides what a
+	 * non-retryable fault means.
+	 */
 	return ihre->bitfields0.source_id == LOONGGPU_LG200_SRCID_CPIPE ||
 	       ihre->bitfields0.source_id == LOONGGPU_LG200_SRCID_SQ_INTERRUPTMSG ||
 	       ihre->bitfields0.source_id == KCD_IRQ_FENCE_SOURCEID ||
-	       (!dev->kcd->noretry && ihre->bitfields0.source_id == LOONGGPU_LG200_SRCID_MMU_PAGE_FAULT);
+	       ihre->bitfields0.source_id == LOONGGPU_LG200_SRCID_MMU_PAGE_FAULT;
 }
 
 static void lg2xx_event_interrupt_wq(struct kcd_node *dev,
@@ -65,6 +86,21 @@ static void lg2xx_event_interrupt_wq(struct kcd_node *dev,
 	uint32_t pasid = ihre->bitfields0.pasid;
 	uint32_t vmid = ihre->bitfields0.vmid;
 	uint32_t queue_id, trap_mask;
+
+	/*
+	 * The LG200 event vector carries the VMID but not the PASID for MMU
+	 * page faults, so a fault from a compute VM arrives as "vmid N pasid
+	 * 0".  Recover the PASID from the VMID before using it: the KCD queue
+	 * manager allocated the VMID and is the only place that knows which
+	 * PASID it belongs to (kcd_dqm_vmid_to_pasid), while the KGD manager's
+	 * table does not describe the KCD VMIDs and stays a fallback.  Passing
+	 * the raw zero on made loonggpu_vm_handle_fault() look the VM up under
+	 * PASID 0, find nothing, and report a handleable fault as unresolvable.
+	 */
+	if (!pasid)
+		pasid = kcd_dqm_vmid_to_pasid(dev->dqm, vmid);
+	if (!pasid)
+		pasid = loonggpu_vmid_to_pasid(dev->adev, vmid);
 
 	if (ihre->bitfields0.source_id == LOONGGPU_LG200_SRCID_CPIPE)
 		kcd_signal_event_interrupt(pasid, context_id, 28);

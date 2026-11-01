@@ -106,7 +106,17 @@ struct loonggpu_kcd_dev {
 	int64_t vram_used[MAX_XCP];
 	uint64_t vram_used_aligned[MAX_XCP];
 	bool init_complete;
-	struct work_struct reset_work;
+
+	/*
+	 * loonggpu_lgkcd_pre_reset() leaves KCD locked (kcd_locked++, DQM
+	 * stopped) and exactly one post_reset must release it - unconditionally,
+	 * even when the reset failed, the way amdgpu unlocks KFD on resume.  The
+	 * flag makes that pairing exactly-once whichever path performs the
+	 * release (a CPIPE asic reset, a full device reset with its internal
+	 * retries, or a failed attempt), because post_reset restarts the DQM and
+	 * must not run twice back to back.
+	 */
+	bool post_reset_pending;
 
 	/* HMM page migration MEMORY_DEVICE_PRIVATE mapping */
 	struct dev_pagemap pgmap;
@@ -159,9 +169,30 @@ int loonggpu_lgkcd_flush_gpu_tlb_pasid(struct loonggpu_device *adev,
 
 bool loonggpu_lgkcd_is_kcd_vmid(struct loonggpu_device *adev, u32 vmid);
 
+/*
+ * CPIPE user-mode compute queues (see lgkcd/kcd_userq.c).
+ *
+ * The DRM compute frontend creates a queue in a DRM VM by handing the kernel
+ * the AQL ring's GPU VA; the kernel uploads the firmware MQD and rings the
+ * doorbell.  Userspace owns and writes the packets.
+ */
+int loonggpu_lgkcd_userq_map_process(struct loonggpu_device *adev, u32 pasid,
+				   u64 pgd_base);
+int loonggpu_lgkcd_userq_create(struct loonggpu_device *adev, u32 pasid,
+				u32 queue_id, u64 queue_va, u64 queue_size);
+int loonggpu_lgkcd_userq_doorbell(struct loonggpu_device *adev, u32 pasid,
+				  u32 queue_id);
+int loonggpu_lgkcd_userq_destroy(struct loonggpu_device *adev, u32 pasid);
+
 int loonggpu_lgkcd_pre_reset(struct loonggpu_device *adev);
 
 int loonggpu_lgkcd_post_reset(struct loonggpu_device *adev);
+
+/*
+ * Release the KCD lock taken by loonggpu_lgkcd_pre_reset(), at most once per
+ * pre_reset.  Returns 0 when there was nothing pending.
+ */
+int loonggpu_lgkcd_post_reset_if_pending(struct loonggpu_device *adev);
 
 void loonggpu_lgkcd_gpu_reset(struct loonggpu_device *adev);
 

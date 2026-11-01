@@ -245,7 +245,7 @@ static int set_queue_properties_from_user(struct queue_properties *q_properties,
 	else if (args->queue_type == KCD_IOC_QUEUE_TYPE_SDMA)
 		q_properties->type = KCD_QUEUE_TYPE_SDMA;
 	else
-		return -EOPNOTSUPP;
+		return -ENOTSUPP;
 
 	q_properties->format = KCD_QUEUE_FORMAT_PM4;
 
@@ -480,7 +480,7 @@ static int kcd_ioctl_get_clock_counters(struct file *filep,
 	args->cpu_clock_counter = ktime_get_raw_ns();
 	args->system_clock_counter = ktime_to_ns(ktime_get_boottime());
 
-	/* Since the counter is in nano-seconds we use 1GHz frequency */
+	/* The counter is in nanoseconds, so the frequency is 1 GHz. */
 	args->system_clock_freq = 1000000000;
 
 	return 0;
@@ -1042,7 +1042,9 @@ static int kcd_ioctl_map_memory_to_gpu(struct file *filep,
 		peer_pdd = kcd_process_device_data_by_id(p, devices_arr[i]);
 		if (WARN_ON_ONCE(!peer_pdd))
 			continue;
-		kcd_flush_tlb(peer_pdd, TLB_FLUSH_LEGACY);
+		err = kcd_flush_tlb(peer_pdd, TLB_FLUSH_LEGACY);
+		if (err)
+			break;
 	}
 	kfree(devices_arr);
 
@@ -1139,12 +1141,14 @@ static int kcd_ioctl_unmap_memory_from_gpu(struct file *filep,
 			peer_pdd = kcd_process_device_data_by_id(p, devices_arr[i]);
 			if (WARN_ON_ONCE(!peer_pdd))
 				continue;
-			kcd_flush_tlb(peer_pdd, TLB_FLUSH_HEAVYWEIGHT);
+			err = kcd_flush_tlb(peer_pdd, TLB_FLUSH_HEAVYWEIGHT);
+			if (err)
+				break;
 		}
 	}
 	kfree(devices_arr);
 
-	return 0;
+	return err;
 
 bind_process_to_device_failed:
 get_mem_obj_from_handle_failed:
@@ -1216,7 +1220,7 @@ static int kcd_ioctl_import_dmabuf(struct file *filep,
 	pdd = kcd_process_device_data_by_id(p, args->gpu_id);
 	mutex_unlock(&p->mutex);
 	if (!pdd)
-		r = -EINVAL;
+		return -EINVAL;
 
 	r = kcd_ipc_import_dmabuf(pdd->dev, p, args->gpu_id, args->dmabuf_fd,
 				  args->va_addr, &args->handle, NULL);
@@ -1617,7 +1621,7 @@ out:
 	if (pid)
 		put_pid(pid);
 
-	if (target)
+	if (!IS_ERR_OR_NULL(target))
 		kcd_unref_process(target);
 
 	return r;
@@ -1806,7 +1810,7 @@ static long kcd_ioctl(struct file *filep, unsigned int cmd, unsigned long arg)
 		goto err_i1;
 	}
 
-	/* Do not trust userspace, use our own definition */
+	/* Do not trust userspace: use the kernel's own definition. */
 	func = ioctl->func;
 
 	if (unlikely(!func)) {
@@ -1837,6 +1841,26 @@ static long kcd_ioctl(struct file *filep, unsigned int cmd, unsigned long arg)
 	} else if (cmd & IOC_OUT) {
 		memset(kdata, 0, usize);
 	}
+
+#if IS_ENABLED(CONFIG_VDD_LOONGSON_SVM)
+	/*
+	 * struct kcd_ioctl_svm_args ends in a flexible array, so the payload
+	 * size the dispatcher copies does not imply sizeof(*svm_args).
+	 * Reject an nattr that would make svm_range_*_attr() index past it.
+	 */
+	if (func == kcd_ioctl_svm && (cmd & IOC_IN)) {
+		struct kcd_ioctl_svm_args *svm_args = (void *)kdata;
+		const size_t attrs_off =
+			offsetof(struct kcd_ioctl_svm_args, attrs);
+
+		if (asize < attrs_off ||
+		    svm_args->nattr >
+			(asize - attrs_off) / sizeof(svm_args->attrs[0])) {
+			retcode = -EINVAL;
+			goto err_i1;
+		}
+	}
+#endif
 
 	retcode = func(filep, process, kdata);
 

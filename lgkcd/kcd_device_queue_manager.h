@@ -64,8 +64,6 @@ union GRBM_GFX_INDEX_BITS {
  *
  * @update_queue: Queue update routine.
  *
- * @exeute_queues: Dispatches the queues list to the H/W.
- *
  * @register_process: This routine associates a specific process with device.
  *
  * @unregister_process: destroys the associations between process to device.
@@ -94,6 +92,8 @@ union GRBM_GFX_INDEX_BITS {
  * @restore_process_queues: Restore all evicted queues of a process
  *
  * @reset_queues: reset queues which consume RAS poison
+ *
+ * @submit_queue: Publishes a user-mode queue's write pointer (doorbell).
  *
  */
 
@@ -186,6 +186,12 @@ struct device_queue_manager {
 	DECLARE_BITMAP(sdma_bitmap, KCD_MAX_SDMA_QUEUES);
 	/* the pasid mapping for each kcd vmid */
 	uint16_t		vmid_pasid[VMID_NUM];
+	/*
+	 * Which KCD VMIDs are currently handed out.  Bits outside
+	 * kcd_vmid_bitmap are never set, so a KCD queue can never be given a
+	 * VMID the CPIPE sealed for the DRM compute frontend.
+	 */
+	DECLARE_BITMAP(vmid_bitmap, VMID_NUM);
 	uint64_t		pipelines_addr;
 	uint64_t		fence_gpu_addr;
 	uint64_t		*fence_addr;

@@ -80,11 +80,9 @@
 				>> KCD_MMAP_GPU_ID_SHIFT)
 
 /*
- * When working with cp scheduler we should assign the HIQ manually or via
- * the loonggpu driver to a fixed hqd slot, here are the fixed HIQ hqd slot
- * definitions for Kaveri. In Kaveri only the first ME queues participates
- * in the cp scheduling taking that in mind we set the HIQ slot in the
- * second ME.
+ * With cp scheduling the HIQ has to be assigned, by hand or by the loonggpu
+ * driver, to a fixed hqd slot.  Only the first ME queues participate in cp
+ * scheduling on Kaveri, so the HIQ slot sits in the second ME.
  */
 #define KCD_CIK_HIQ_PIPE 4
 #define KCD_CIK_HIQ_QUEUE 0
@@ -360,6 +358,15 @@ enum kcd_queue_format {
 	KCD_QUEUE_FORMAT_PM4
 };
 
+/* Diagnostic HIQ/MQD ABI tracing, defined in kcd_abi_trace.c.  Observation
+ * only: it never changes the bytes the kernel emits. */
+extern bool kcd_abi_trace;
+
+void kcd_abi_trace_packet(const char *name, const void *packet,
+			  unsigned int dwords);
+void kcd_abi_trace_mqd(const char *name, const void *mqd,
+		       unsigned int dwords);
+
 enum KCD_QUEUE_PRIORITY {
 	KCD_QUEUE_PRIORITY_MINIMUM = 0,
 	KCD_QUEUE_PRIORITY_MAXIMUM = 15
@@ -528,9 +535,7 @@ struct qcm_process_device {
 	bool is_debug;
 	unsigned int evicted; /* eviction counter, 0=active */
 
-	/* This flag tells if we should reset all wavefronts on
-	 * process termination
-	 */
+	/* Set when all wavefronts have to be reset on process termination. */
 	bool reset_wavefronts;
 
 	/* Contains page table flags such as LOONGGPU_PTE_VALID since gfx9 */
@@ -576,9 +581,8 @@ enum kcd_pdd_bound {
 #define MAX_SYSFS_FILENAME_LEN 15
 
 /*
- * SDMA counter runs at 100MHz frequency.
- * We display SDMA activity in microsecond granularity in sysfs.
- * As a result, the divisor is 100.
+ * The SDMA counter runs at 100 MHz.  sysfs reports SDMA activity in
+ * microseconds, so the divisor is 100.
  */
 #define SDMA_ACTIVITY_DIVISOR  100
 
@@ -708,9 +712,9 @@ struct kcd_process {
 	struct hlist_node kcd_processes;
 
 	/*
-	 * Opaque pointer to mm_struct. We don't hold a reference to
-	 * it so it should never be dereferenced from here. This is
-	 * only used for looking up processes by their mm.
+	 * Opaque pointer to mm_struct.  No reference is held, so it must never
+	 * be dereferenced from here; it is only used to look processes up by
+	 * their mm.
 	 */
 	void *mm;
 
@@ -728,7 +732,7 @@ struct kcd_process {
 	 */
 	struct task_struct *lead_thread;
 
-	/* We want to receive a notification when the mm_struct is destroyed */
+	/* Receives a notification when the mm_struct is destroyed */
 	struct mmu_notifier mmu_notifier;
 
 	u32 pasid;
@@ -782,17 +786,17 @@ struct kcd_process {
 	/* per-process-per device debug event fd file */
 	struct file *dbg_ev_file;
 
-	/* If the process is a kcd debugger, we need to know so we can clean
-	 * up at exit time.  If a process enables debugging on itself, it does
-	 * its own clean-up, so we don't set the flag here.  We track this by
-	 * counting the number of processes this process is debugging.
+	/* Non-zero when this process is a kcd debugger, which has to be known
+	 * at exit time.  A process that enables debugging on itself does its
+	 * own clean-up and leaves the count at zero; otherwise the count is the
+	 * number of processes this one is debugging.
 	 */
 	atomic_t debugged_process_count;
 
 	/* If the process is a debugged, this is the debugger process */
 	struct kcd_process *debugger_process;
 
-	/* Kobj for our procfs */
+	/* Kobj for this process's procfs entry */
 	struct kobject *kobj;
 	struct kobject *kobj_queues;
 	struct attribute attr_pasid;
@@ -1022,6 +1026,7 @@ struct kernel_queue *kernel_queue_init(struct kcd_node *dev,
 					enum kcd_queue_type type);
 void kernel_queue_uninit(struct kernel_queue *kq, bool hanging);
 int kcd_dqm_evict_pasid(struct device_queue_manager *dqm, u32 pasid);
+uint32_t kcd_dqm_vmid_to_pasid(struct device_queue_manager *dqm, uint32_t vmid);
 
 /* Process Queue Manager */
 struct process_queue_node {
@@ -1113,6 +1118,29 @@ void pm_release_ib(struct packet_manager *pm);
 
 int pm_submit_queue(struct packet_manager *pm, uint32_t pasid, uint32_t queue_id);
 
+/*
+ * DRM-side user-mode compute queues (kcd_userq.c).  These publish and drive a
+ * CPIPE queue whose ring lives in a DRM VM rather than in a KCD process.  The
+ * MQD layout below is a hardware ABI and must stay identical to struct
+ * lg2xx_mqd.
+ */
+struct kcd_userq_mqd {
+	u32	base_addr_lo, base_addr_hi;
+	u32	rd_ptr_lo, rd_ptr_hi;
+	u32	wr_ptr_lo, wr_ptr_hi;
+	u32	length;
+	u32	pasid;
+	u32	queue_id;
+	u32	queue_type;
+	u32	doorbell_offset;
+	u32	cwsr_lo, cwsr_hi, cwsr_size;
+};
+
+int kcd_userq_create(struct kcd_dev *kcd, u32 pasid, u32 queue_id,
+		     u64 queue_va, u64 queue_size);
+int kcd_userq_doorbell(struct kcd_dev *kcd, u32 pasid, u32 queue_id);
+int kcd_userq_destroy(struct kcd_dev *kcd, u32 pasid);
+
 /* Following PM funcs can be shared among VI and AI */
 
 uint64_t kcd_get_number_elems(struct kcd_dev *kcd);
@@ -1152,7 +1180,7 @@ void kcd_signal_reset_event(struct kcd_node *dev);
 
 void kcd_signal_poison_consumed_event(struct kcd_node *dev, u32 pasid);
 
-void kcd_flush_tlb(struct kcd_process_device *pdd, enum TLB_FLUSH_TYPE type);
+int kcd_flush_tlb(struct kcd_process_device *pdd, enum TLB_FLUSH_TYPE type);
 
 static inline bool kcd_flush_tlb_after_unmap(struct kcd_dev *dev)
 {

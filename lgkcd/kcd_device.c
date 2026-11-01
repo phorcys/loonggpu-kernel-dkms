@@ -226,9 +226,23 @@ bool kgd2kcd_device_init(struct kcd_dev *kcd,
 	 */
 	kcd->pci_atomic_requested = loonggpu_lgkcd_have_atomics_support(kcd->adev);
 
-	first_vmid_kcd = ffs(gpu_resources->compute_vmid_bitmap)-1;
-	last_vmid_kcd = fls(gpu_resources->compute_vmid_bitmap)-1;
-	vmid_num_kcd = last_vmid_kcd - first_vmid_kcd + 1;
+	if (!gpu_resources->compute_vmid_bitmap) {
+		dev_err(kcd_device, "KCD VMID bitmap cannot be empty\n");
+		goto out;
+	}
+	if (bitmap_empty(gpu_resources->cp_queue_bitmap, KGD_MAX_QUEUES)) {
+		dev_err(kcd_device, "KCD queue bitmap cannot be empty\n");
+		goto out;
+	}
+	first_vmid_kcd = ffs(gpu_resources->compute_vmid_bitmap) - 1;
+	last_vmid_kcd = fls(gpu_resources->compute_vmid_bitmap) - 1;
+	vmid_num_kcd = hweight32(gpu_resources->compute_vmid_bitmap);
+	if (gpu_resources->compute_vmid_bitmap !=
+	    GENMASK(last_vmid_kcd, first_vmid_kcd)) {
+		dev_err(kcd_device, "KCD VMID bitmap must be contiguous: 0x%x\n",
+			gpu_resources->compute_vmid_bitmap);
+		goto out;
+	}
 
 	/* Verify module parameters regarding mapped process number*/
 	max_proc_per_quantum = vmid_num_kcd;
@@ -319,6 +333,11 @@ bool kgd2kcd_device_init(struct kcd_dev *kcd,
 	goto out;
 
 node_init_error:
+	if (loonggpu_cpipe_resources_quarantined(kcd->adev)) {
+		dev_err(kcd_device,
+			"Retaining KCD backing after unreset CPIPE initialization failure\n");
+		goto out;
+	}
 node_alloc_error:
 	kcd_cleanup_nodes(kcd, i);
 	if (kcd->has_doorbells)
@@ -337,6 +356,15 @@ out:
 
 void kgd2kcd_device_exit(struct kcd_dev *kcd)
 {
+	if (loonggpu_cpipe_resources_quarantined(kcd->adev)) {
+		int i;
+
+		for (i = 0; kcd->init_complete && i < kcd->num_nodes; i++)
+			cancel_work_sync(&kcd->nodes[i]->dqm->hw_exception_work);
+		dev_err(kcd_device,
+			"Refusing to free KCD backing while CPIPE resources are quarantined\n");
+		return;
+	}
 	if (kcd->init_complete) {
 		/* Cleanup KCD nodes */
 		kcd_cleanup_nodes(kcd, kcd->num_nodes);
@@ -362,10 +390,14 @@ int kgd2kcd_pre_reset(struct kcd_dev *kcd)
 	for (i = 0; i < kcd->num_nodes; i++) {
 		node = kcd->nodes[i];
 		kcd_smi_event_update_gpu_reset(node, false);
-		node->dqm->ops.pre_reset(node->dqm);
 	}
 
+	/* Stop and unmap cleanly before marking the DQM as resetting. */
 	kgd2kcd_suspend(kcd, false);
+	for (i = 0; i < kcd->num_nodes; i++) {
+		node = kcd->nodes[i];
+		node->dqm->ops.pre_reset(node->dqm);
+	}
 
 	for (i = 0; i < kcd->num_nodes; i++)
 		kcd_signal_reset_event(kcd->nodes[i]);
@@ -374,15 +406,13 @@ int kgd2kcd_pre_reset(struct kcd_dev *kcd)
 }
 
 /*
- * Fix me. KCD won't be able to resume existing process for now.
- * We will keep all existing process in a evicted state and
- * wait the process to be terminated.
+ * KCD cannot resume an existing process after a device reset, so processes
+ * stay evicted until they terminate.
  */
 
 int kgd2kcd_post_reset(struct kcd_dev *kcd)
 {
-	int ret;
-	struct kcd_node *node;
+	int ret = 0;
 	int i;
 
 	if (!kcd->init_complete)
@@ -391,15 +421,27 @@ int kgd2kcd_post_reset(struct kcd_dev *kcd)
 	for (i = 0; i < kcd->num_nodes; i++) {
 		ret = kcd_resume(kcd->nodes[i]);
 		if (ret)
-			return ret;
+			/*
+			 * Remember the failure but keep going: the kcd_locked
+			 * counter below has to stay balanced against
+			 * kgd2kcd_pre_reset() no matter what, or every KCD
+			 * client stays evicted forever after one failed
+			 * restart.  The DQM restart can also be refused mid
+			 * recovery by the CPIPE state gate.
+			 */
+			break;
 	}
 
 	mutex_lock(&kcd_processes_mutex);
 	--kcd_locked;
 	mutex_unlock(&kcd_processes_mutex);
 
+	if (ret)
+		return ret;
+
 	for (i = 0; i < kcd->num_nodes; i++) {
-		node = kcd->nodes[i];
+		struct kcd_node *node = kcd->nodes[i];
+
 		kcd_smi_event_update_gpu_reset(node, true);
 	}
 
@@ -532,9 +574,9 @@ int kgd2kcd_quiesce_mm(struct mm_struct *mm, uint32_t trigger)
 	struct kcd_process *p;
 	int r;
 
-	/* Because we are called from arbitrary context (workqueue) as opposed
-	 * to process context, kcd_process could attempt to exit while we are
-	 * running so the lookup function increments the process ref count.
+	/* Called from arbitrary context (workqueue) rather than process
+	 * context, so the process can exit while this runs; the lookup takes
+	 * the reference that keeps it alive.
 	 */
 	p = kcd_lookup_process_by_mm(mm);
 	if (!p)
@@ -552,9 +594,9 @@ int kgd2kcd_resume_mm(struct mm_struct *mm)
 	struct kcd_process *p;
 	int r;
 
-	/* Because we are called from arbitrary context (workqueue) as opposed
-	 * to process context, kcd_process could attempt to exit while we are
-	 * running so the lookup function increments the process ref count.
+	/* Called from arbitrary context (workqueue) rather than process
+	 * context, so the process can exit while this runs; the lookup takes
+	 * the reference that keeps it alive.
 	 */
 	p = kcd_lookup_process_by_mm(mm);
 	if (!p)
@@ -711,36 +753,32 @@ kcd_gtt_restart_search:
 	pr_debug("gpu_addr = %p, cpu_addr = %p\n",
 			(uint64_t *) (*mem_obj)->gpu_addr, (*mem_obj)->cpu_ptr);
 
-	/* If we need only one chunk, mark it as allocated and get out */
+	/* One chunk is enough: mark it and return. */
 	if (size <= kcd->gtt_sa_chunk_size) {
 		pr_debug("Single bit\n");
 		__set_bit(found, kcd->gtt_sa_bitmap);
 		goto kcd_gtt_out;
 	}
 
-	/* Otherwise, try to see if we have enough contiguous chunks */
+	/* Otherwise look for enough contiguous chunks. */
 	cur_size = size - kcd->gtt_sa_chunk_size;
 	do {
 		(*mem_obj)->range_end =
 			find_next_zero_bit(kcd->gtt_sa_bitmap,
 					kcd->gtt_sa_num_of_chunks, ++found);
-		/*
-		 * If next free chunk is not contiguous than we need to
-		 * restart our search from the last free chunk we found (which
-		 * wasn't contiguous to the previous ones
+		/* A free chunk that does not follow on restarts the search
+		 * from the last free chunk found.
 		 */
 		if ((*mem_obj)->range_end != found) {
 			start_search = found;
 			goto kcd_gtt_restart_search;
 		}
 
-		/*
-		 * If we reached end of buffer, bail out with error
-		 */
+		/* Running past the end of the buffer is a failure. */
 		if (found == kcd->gtt_sa_num_of_chunks)
 			goto kcd_gtt_no_free_chunk;
 
-		/* Check if we don't need another chunk */
+		/* Stop once the remaining size fits. */
 		if (cur_size <= kcd->gtt_sa_chunk_size)
 			cur_size = 0;
 		else

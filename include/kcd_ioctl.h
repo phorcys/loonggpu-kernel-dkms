@@ -1210,7 +1210,7 @@ struct kcd_ioctl_dbg_trap_args {
 #define LGKCD_COMMAND_START		0x01
 #define LGKCD_COMMAND_END		0x26
 
-/* non-upstream ioctls */
+/* Driver-specific ioctls. */
 #define LGKCD_IOC_IPC_IMPORT_HANDLE                                    \
 		LGKCD_IOWR(0x80, struct kcd_ioctl_ipc_import_handle_args)
 

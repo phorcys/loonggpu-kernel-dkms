@@ -183,7 +183,7 @@ int pm_send_direct(struct packet_manager *pm, struct list_head *dqm_queues)
 
 	mutex_lock(&pm->lock);
 	retval = kq_acquire_packet_buffer(pm->priv_queue,
-					packet_size_4bytes, &rl_buffer);
+					packet_size_4bytes, &rl_buffer, false);
 	if (retval) {
 		mutex_unlock(&pm->lock);
 		return retval;
@@ -197,7 +197,9 @@ int pm_send_direct(struct packet_manager *pm, struct list_head *dqm_queues)
 		mutex_unlock(&pm->lock);
 		return retval;
 	}
-	kq_submit_packet(pm->priv_queue);
+	retval = kq_submit_packet(pm->priv_queue);
+	if (retval)
+		kq_rollback_packet(pm->priv_queue);
 	mutex_unlock(&pm->lock);
 
 	return retval;
@@ -214,18 +216,20 @@ int pm_send_query_status(struct packet_manager *pm, uint64_t fence_address,
 
 	size = pm->pmf->query_status_size;
 	mutex_lock(&pm->lock);
-	kq_acquire_packet_buffer(pm->priv_queue,
-			size / sizeof(uint32_t), (unsigned int **)&buffer);
-	if (!buffer) {
+	retval = kq_acquire_packet_buffer(pm->priv_queue,
+				size / sizeof(uint32_t),
+				(unsigned int **)&buffer, true);
+	if (retval || !buffer) {
+		if (!retval)
+			retval = -ENOMEM;
 		pr_err("Failed to allocate buffer on kernel queue\n");
-		retval = -ENOMEM;
 		goto out;
 	}
 
 	retval = pm->pmf->query_status(pm, buffer, fence_address, fence_value);
 	if (!retval)
-		kq_submit_packet(pm->priv_queue);
-	else
+		retval = kq_submit_control_packet(pm->priv_queue);
+	if (retval)
 		kq_rollback_packet(pm->priv_queue);
 
 out:
@@ -242,18 +246,20 @@ int pm_send_unmap_queue(struct packet_manager *pm,
 
 	size = pm->pmf->unmap_queues_size;
 	mutex_lock(&pm->lock);
-	kq_acquire_packet_buffer(pm->priv_queue,
-			size / sizeof(uint32_t), (unsigned int **)&buffer);
-	if (!buffer) {
+	retval = kq_acquire_packet_buffer(pm->priv_queue,
+				size / sizeof(uint32_t),
+				(unsigned int **)&buffer, true);
+	if (retval || !buffer) {
+		if (!retval)
+			retval = -ENOMEM;
 		pr_err("Failed to allocate buffer on kernel queue\n");
-		retval = -ENOMEM;
 		goto out;
 	}
 
 	retval = pm->pmf->unmap_queues(pm, buffer, filter, filter_param, reset);
 	if (!retval)
-		kq_submit_packet(pm->priv_queue);
-	else
+		retval = kq_submit_control_packet(pm->priv_queue);
+	if (retval)
 		kq_rollback_packet(pm->priv_queue);
 
 out:
@@ -270,18 +276,20 @@ int pm_submit_queue(struct packet_manager *pm,
 
 	size = pm->pmf->submit_queue_size;
 	mutex_lock(&pm->lock);
-	kq_acquire_packet_buffer(pm->priv_queue,
-			size / sizeof(uint32_t), (unsigned int **)&buffer);
-	if (!buffer) {
+	retval = kq_acquire_packet_buffer(pm->priv_queue,
+				size / sizeof(uint32_t),
+				(unsigned int **)&buffer, false);
+	if (retval || !buffer) {
+		if (!retval)
+			retval = -ENOMEM;
 		pr_err("Failed to allocate buffer on kernel queue\n");
-		retval = -EBUSY;
 		goto out;
 	}
 
 	retval = pm->pmf->submit_queue(pm, buffer, pasid, queue_id);
 	if (!retval)
-		kq_submit_packet(pm->priv_queue);
-	else
+		retval = kq_submit_packet(pm->priv_queue);
+	if (retval)
 		kq_rollback_packet(pm->priv_queue);
 
 out:
@@ -312,14 +320,16 @@ int pm_debugfs_hang_hws(struct packet_manager *pm)
 	size = pm->pmf->query_status_size;
 	mutex_lock(&pm->lock);
 	kq_acquire_packet_buffer(pm->priv_queue,
-			size / sizeof(uint32_t), (unsigned int **)&buffer);
+			size / sizeof(uint32_t), (unsigned int **)&buffer, false);
 	if (!buffer) {
 		pr_err("Failed to allocate buffer on kernel queue\n");
 		r = -ENOMEM;
 		goto out;
 	}
 	memset(buffer, 0x55, size);
-	kq_submit_packet(pm->priv_queue);
+	r = kq_submit_packet(pm->priv_queue);
+	if (r)
+		kq_rollback_packet(pm->priv_queue);
 
 	pr_info("Submitting %x %x %x %x %x %x %x to HIQ to hang the HWS.",
 		buffer[0], buffer[1], buffer[2], buffer[3],

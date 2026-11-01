@@ -1,6 +1,7 @@
 LGKCD_SOURCES ?=
 
 LGKCD_SOURCES += lgkcd/kcd_ipc.c
+LGKCD_SOURCES += lgkcd/kcd_userq.c
 LGKCD_SOURCES += lgkcd/kcd_chardev.c
 LGKCD_SOURCES += lgkcd/kcd_crat.c
 LGKCD_SOURCES += lgkcd/kcd_debug.c
@@ -16,6 +17,7 @@ LGKCD_SOURCES += lgkcd/kcd_mqd_manager.c
 LGKCD_SOURCES += lgkcd/kcd_mqd_manager_lg2xx.c
 LGKCD_SOURCES += lgkcd/kcd_packet_manager.c
 LGKCD_SOURCES += lgkcd/kcd_packet_manager_lg2xx.c
+LGKCD_SOURCES += lgkcd/kcd_abi_trace.c
 LGKCD_SOURCES += lgkcd/kcd_pasid.c
 LGKCD_SOURCES += lgkcd/kcd_process.c
 LGKCD_SOURCES += lgkcd/kcd_process_queue_manager.c

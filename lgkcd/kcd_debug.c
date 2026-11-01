@@ -289,8 +289,8 @@ int kcd_dbg_trap_set_flags(struct kcd_process *target, uint32_t *flags)
  *	target: target process
  *	unwind: If this is unwinding a failed kcd_dbg_trap_enable()
  *	unwind_count:
- *		If unwind == true, how far down the pdd list we need
- *				to unwind
+ *		If unwind == true, how far down the pdd list to
+ *				unwind
  *		else: ignored
  */
 void kcd_dbg_trap_deactivate(struct kcd_process *target, bool unwind, int unwind_count)
@@ -312,9 +312,9 @@ void kcd_dbg_trap_deactivate(struct kcd_process *target, bool unwind, int unwind
 	for (i = 0; i < target->n_pdds; i++) {
 		struct kcd_process_device *pdd = target->pdds[i];
 
-		/* If this is an unwind, and we have unwound the required
-		 * enable calls on the pdd list, we need to stop now
-		 * otherwise we may mess up another debugger session.
+		/* An unwind stops once the required enable calls on the pdd
+		 * list have been undone, or it would disturb another debugger
+		 * session.
 		 */
 		if (unwind && i == unwind_count)
 			break;
@@ -408,8 +408,8 @@ int kcd_dbg_trap_activate(struct kcd_process *target)
 	return 0;
 
 unwind_err:
-	/* Enabling debug failed, we need to disable on
-	 * all GPUs so the enable is all or nothing.
+	/* Enabling debug failed: disable it on all GPUs, so the enable is
+	 * all or nothing.
 	 */
 	kcd_dbg_trap_deactivate(target, true, i);
 	return r;
@@ -446,7 +446,7 @@ int kcd_dbg_trap_enable(struct kcd_process *target, uint32_t fd,
 	if (target->runtime_info.runtime_state == DEBUG_RUNTIME_STATE_ENABLED)
 		kcd_dbg_trap_activate(target);
 
-	/* We already hold the process reference but hold another one for the
+	/* The process reference is already held; take another one for the
 	 * debug session.
 	 */
 	kref_get(&target->ref);
@@ -584,6 +584,10 @@ int kcd_dbg_trap_device_snapshot(struct kcd_process *target,
 		device_info.scratch_limit = pdd->scratch_limit;
 		device_info.gpuvm_base = pdd->gpuvm_base;
 		device_info.gpuvm_limit = pdd->gpuvm_limit;
+		if (!topo_dev) {
+			r = -ENODEV;
+			break;
+		}
 		device_info.location_id = topo_dev->node_props.location_id;
 		device_info.vendor_id = topo_dev->node_props.vendor_id;
 		device_info.device_id = topo_dev->node_props.device_id;

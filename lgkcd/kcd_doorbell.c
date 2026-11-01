@@ -12,16 +12,15 @@
 
 /*
  * Each device exposes a doorbell aperture, a PCI MMIO aperture that
- * receives 32-bit writes that are passed to queues as wptr values.
- * The doorbells are intended to be written by applications as part
- * of queueing work on user-mode queues.
- * We assign doorbells to applications in PAGE_SIZE-sized and aligned chunks.
- * We map the doorbell address space into user-mode when a process creates
+ * receives 32-bit writes that are passed to queues as wptr values.  The
+ * doorbells are written by applications as part of queueing work on
+ * user-mode queues.  Doorbells are assigned in PAGE_SIZE-sized, aligned
+ * chunks, and the aperture is mapped into user-mode when a process creates
  * its first queue on each device.
- * Although the mapping is done by KCD, it is equivalent to an mmap of
- * the /dev/kcd with the particular device encoded in the mmap offset.
- * There will be other uses for mmap of /dev/kcd, so only a range of
- * offsets (KCD_MMAP_DOORBELL_START-END) is used for doorbells.
+ *
+ * The mapping is done by KCD but is equivalent to an mmap of /dev/kcd with
+ * the device encoded in the mmap offset.  /dev/kcd has other mmap uses, so
+ * only a range of offsets (KCD_MMAP_DOORBELL_START-END) is used here.
  */
 
 /* # of doorbell bytes allocated for each process. */
@@ -83,10 +82,8 @@ int kcd_doorbell_mmap(struct kcd_node *dev, struct kcd_process *process,
 	phys_addr_t address;
 	struct kcd_process_device *pdd;
 
-	/*
-	 * For simplicitly we only allow mapping of the entire doorbell
-	 * allocation of a single device & process.
-	 */
+	/* Only the whole doorbell allocation of a single device and process can
+	 * be mapped. */
 	if (vma->vm_end - vma->vm_start != kcd_doorbell_process_slice(dev->kcd))
 		return -EINVAL;
 
@@ -131,12 +128,15 @@ void __iomem *kcd_get_kernel_doorbell(struct kcd_dev *kcd,
 
 	mutex_lock(&kcd->doorbell_mutex);
 	inx = find_first_zero_bit(kcd->doorbell_bitmap, PAGE_SIZE / sizeof(u64));
+	/* The bitmap has one bit per 8-byte doorbell in the page, so a full
+	 * bitmap makes find_first_zero_bit() return its size. */
+	if (inx >= PAGE_SIZE / sizeof(u64)) {
+		mutex_unlock(&kcd->doorbell_mutex);
+		return NULL;
+	}
 
 	__set_bit(inx, kcd->doorbell_bitmap);
 	mutex_unlock(&kcd->doorbell_mutex);
-
-	if (inx >= KCD_MAX_NUM_OF_QUEUES_PER_PROCESS)
-		return NULL;
 
 	*doorbell_off = loonggpu_doorbell_index_on_bar(kcd->adev, kcd->doorbells, inx);
 
@@ -151,6 +151,11 @@ void __iomem *kcd_get_kernel_doorbell(struct kcd_dev *kcd,
 void kcd_release_kernel_doorbell(struct kcd_dev *kcd, u64 __iomem *db_addr)
 {
 	unsigned int inx;
+
+	/* LG200 has no userspace-visible doorbells: the kernel queue owns no
+	 * doorbell slot, so release must tolerate a NULL address. */
+	if (!db_addr)
+		return;
 
 	inx = (unsigned int)(db_addr - kcd->doorbell_kernel_ptr);
 

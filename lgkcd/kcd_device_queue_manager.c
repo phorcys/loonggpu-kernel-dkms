@@ -107,9 +107,8 @@ static void kcd_hws_hang(struct device_queue_manager *dqm)
 	 */
 	dqm->is_hws_hang = true;
 
-	/* It's possible we're detecting a HWS hang in the
-	 * middle of a GPU reset. No need to schedule another
-	 * reset in this case.
+	/* A HWS hang can be detected while a GPU reset is already running; do
+	 * not schedule another reset then.
 	 */
 	if (!dqm->is_resetting)
 		schedule_work(&dqm->hw_exception_work);
@@ -148,10 +147,9 @@ static int allocate_doorbell(struct qcm_process_device *qpd,
 		uint32_t *idx_offset = dev->kcd->shared_resources.sdma_doorbell_idx;
 
 		/*
-		 * q->properties.sdma_engine_id corresponds to the virtual
-		 * sdma engine number. However, for doorbell allocation,
-		 * we need the physical sdma engine id in order to get the
-		 * correct doorbell offset.
+		 * q->properties.sdma_engine_id corresponds to the virtual sdma
+		 * engine number, but doorbell allocation needs the physical sdma
+		 * engine id to compute the correct doorbell offset.
 		 */
 		uint32_t valid_id = idx_offset[qpd->dqm->dev->node_id *
 					       get_num_all_sdma_engines(qpd->dqm) +
@@ -258,13 +256,11 @@ out_unlock:
 	return retval;
 }
 
-/* suspend_single_queue does not lock the dqm like the
- * evict_process_queues_cpsch. You should
- * lock the dqm before calling, and unlock after calling.
- *
- * The reason we don't lock the dqm is because this function may be
- * called on multiple queues in a loop, so rather than locking/unlocking
- * multiple times, we will just keep the dqm locked for all of the calls.
+/*
+ * suspend_single_queue does not lock the dqm the way
+ * evict_process_queues_cpsch does: the caller holds it and unlocks after the
+ * call.  Queues are suspended in a loop, so the lock is taken once around the
+ * loop instead of once per queue.
  */
 static int suspend_single_queue(struct device_queue_manager *dqm,
 				      struct kcd_process_device *pdd,
@@ -297,13 +293,11 @@ static int suspend_single_queue(struct device_queue_manager *dqm,
 	return 0;
 }
 
-/* resume_single_queue does not lock the dqm like the functions
- * restore_process_queues_cpsch. You should
- * lock the dqm before calling, and unlock after calling.
- *
- * The reason we don't lock the dqm is because this function may be
- * called on multiple queues in a loop, so rather than locking/unlocking
- * multiple times, we will just keep the dqm locked for all of the calls.
+/*
+ * resume_single_queue does not lock the dqm the way
+ * restore_process_queues_cpsch does: the caller holds it and unlocks after the
+ * call.  Queues are resumed in a loop, so the lock is taken once around the
+ * loop instead of once per queue.
  */
 static int resume_single_queue(struct device_queue_manager *dqm,
 				      struct qcm_process_device *qpd,
@@ -428,6 +422,102 @@ out:
 	return retval;
 }
 
+/*
+ * KCD VMID allocation: one VMID per process, taken from the bitmap the CPIPE
+ * sealed for KCD, with a vmid->pasid table used to reconstruct attribution.
+ *
+ * Only the bitmap bookkeeping is unconditional.  Programming the hardware
+ * pasid<->vmid mapping is not wired up: the one mechanism the driver knows for
+ * it is SCMD32 VM_BIND (0x84), which works on the DRM ring but has never been
+ * exercised from the HIQ, and a guessed encoding must not be submitted to the
+ * firmware.  The allocation is recorded and the queue keeps vmid 0 until a
+ * probe confirms the HIQ accepts VM_BIND, so callers get a vmid for accounting
+ * while the hardware mapping is unchanged.
+ */
+
+/**
+ * allocate_vmid - reserve a KCD VMID for @pasid
+ * @dqm: device queue manager
+ * @pasid: owning process PASID
+ *
+ * Returns the VMID on success, or -ENOSPC when the KCD share is exhausted.
+ * The CPIPE partition guarantees DRM's VMIDs are never handed out here.
+ */
+static int allocate_vmid(struct device_queue_manager *dqm, uint32_t pasid)
+{
+	struct loonggpu_device *adev = dqm->dev->adev;
+	struct loonggpu_cpipe *cpipe = &adev->gfx.mec.cpipe;
+	int vmid = -ENOSPC;
+	u32 avail;
+
+	dqm_lock(dqm);
+	if (dqm->dev->adev->family_type == CHIP_LG200 ||
+	    dqm->dev->adev->family_type == CHIP_LG210) {
+		/* Only the CPIPE-sealed KCD VMIDs are ours to hand out. */
+		avail = cpipe->kcd_vmid_bitmap &
+			~bitmap_read(dqm->vmid_bitmap, 0, VMID_NUM);
+	} else {
+		avail = GENMASK(7, adev->vm_manager.first_kcd_vmid);
+		avail &= ~bitmap_read(dqm->vmid_bitmap, 0, VMID_NUM);
+	}
+
+	if (!avail)
+		goto out;
+
+	vmid = __ffs(avail);
+	__set_bit(vmid, dqm->vmid_bitmap);
+	dqm->vmid_pasid[vmid] = pasid;
+out:
+	dqm_unlock(dqm);
+
+	if (vmid >= 0)
+		pr_debug("KCD VMID %d allocated to pasid 0x%x\n", vmid, pasid);
+	return vmid;
+}
+
+/**
+ * deallocate_vmid - release the VMID previously allocated to @pasid
+ *
+ * unregister_process() calls this with dqm->lock already held, and the mutex
+ * is not recursive, so the bookkeeping below must not take it again.
+ */
+static void deallocate_vmid(struct device_queue_manager *dqm, uint32_t pasid)
+{
+	int vmid;
+
+	for (vmid = 0; vmid < VMID_NUM; ++vmid) {
+		if (test_bit(vmid, dqm->vmid_bitmap) &&
+		    dqm->vmid_pasid[vmid] == pasid) {
+			dqm->vmid_pasid[vmid] = 0;
+			__clear_bit(vmid, dqm->vmid_bitmap);
+			pr_debug("KCD VMID %d released from pasid 0x%x\n",
+				 vmid, pasid);
+			break;
+		}
+	}
+}
+
+/**
+ * kcd_dqm_vmid_to_pasid - PASID @vmid was allocated to.
+ *
+ * KCD owns its own VMID allocator (allocate_vmid/deallocate_vmid), so the KGD
+ * manager's table does not describe the KCD VMIDs.  The MMU fault path needs
+ * the PASID to find the VM, and the LG200 fault vector carries the VMID but
+ * not the PASID, so the answer has to come from here.
+ */
+uint32_t kcd_dqm_vmid_to_pasid(struct device_queue_manager *dqm, uint32_t vmid)
+{
+	uint32_t pasid;
+
+	if (!dqm || vmid >= VMID_NUM)
+		return 0;
+
+	dqm_lock(dqm);
+	pasid = dqm->vmid_pasid[vmid];
+	dqm_unlock(dqm);
+	return pasid;
+}
+
 static int register_process(struct device_queue_manager *dqm,
 					struct qcm_process_device *qpd)
 {
@@ -445,6 +535,16 @@ static int register_process(struct device_queue_manager *dqm,
 	/* Retrieve PD base */
 	pd_base = loonggpu_lgkcd_gpuvm_get_process_page_dir(pdd->drm_priv);
 
+	/*
+	 * One VMID per process.  A failure here is not fatal: queues still run
+	 * with vmid 0 and interrupt attribution stays PASID-keyed.  The VMID is
+	 * recorded so it can be used once the HIQ pasid<->vmid mapping is
+	 * confirmed.
+	 */
+	if (allocate_vmid(dqm, pdd->process->pasid) < 0)
+		pr_debug("no KCD VMID free; process 0x%x runs with vmid 0\n",
+			 pdd->process->pasid);
+
 	dqm_lock(dqm);
 	list_add(&n->list, &dqm->queues);
 
@@ -456,9 +556,8 @@ static int register_process(struct device_queue_manager *dqm,
 
 	dqm_unlock(dqm);
 
-	/* Outside the DQM lock because under the DQM lock we can't do
-	 * reclaim or take other locks that others hold while reclaiming.
-	 */
+	/* Outside the DQM lock: it must not nest with reclaim, or with any
+	 * lock a reclaimer holds. */
 	kcd_inc_compute_active(dqm->dev);
 
 	return 0;
@@ -481,6 +580,7 @@ static int unregister_process(struct device_queue_manager *dqm,
 			list_del(&cur->list);
 			kfree(cur);
 			dqm->processes_count--;
+			deallocate_vmid(dqm, qpd_to_pdd(qpd)->process->pasid);
 			goto out;
 		}
 	}
@@ -489,9 +589,8 @@ static int unregister_process(struct device_queue_manager *dqm,
 out:
 	dqm_unlock(dqm);
 
-	/* Outside the DQM lock because under the DQM lock we can't do
-	 * reclaim or take other locks that others hold while reclaiming.
-	 */
+	/* Outside the DQM lock: it must not nest with reclaim, or with any
+	 * lock a reclaimer holds. */
 	if (!retval)
 		kcd_dec_compute_active(dqm->dev);
 
@@ -612,11 +711,22 @@ static int start_cpsch(struct device_queue_manager *dqm)
 	dqm->is_resetting = false;
 	dqm->sched_running = true;
 
-	execute_queues_cpsch(dqm, KCD_UNMAP_QUEUES_FILTER_DYNAMIC_QUEUES, 0);
+	retval = execute_queues_cpsch(dqm,
+				      KCD_UNMAP_QUEUES_FILTER_DYNAMIC_QUEUES,
+				      0);
+	if (retval)
+		goto fail_execute_queues;
 
 	dqm_unlock(dqm);
 
 	return 0;
+fail_execute_queues:
+	dqm->sched_running = false;
+	if (loonggpu_cpipe_resources_quarantined(dqm->dev->adev)) {
+		dqm_unlock(dqm);
+		return retval;
+	}
+	kcd_gtt_sa_free(dqm->dev, dqm->fence_mem);
 fail_allocate_vidmem:
 	pm_uninit(&dqm->packet_mgr, false);
 fail_packet_manager_init:
@@ -627,6 +737,7 @@ fail_packet_manager_init:
 static int stop_cpsch(struct device_queue_manager *dqm)
 {
 	bool hanging;
+	int r = 0;
 
 	dqm_lock(dqm);
 	if (!dqm->sched_running) {
@@ -634,12 +745,18 @@ static int stop_cpsch(struct device_queue_manager *dqm)
 		return 0;
 	}
 
-	if (!dqm->is_hws_hang) {
-		unmap_queues_cpsch(dqm, KCD_UNMAP_QUEUES_FILTER_ALL_QUEUES, 0, false);
-	}
+	if (!dqm->is_hws_hang)
+		r = unmap_queues_cpsch(dqm,
+				       KCD_UNMAP_QUEUES_FILTER_ALL_QUEUES,
+				       0, false);
 
-	hanging = dqm->is_hws_hang || dqm->is_resetting;
+	hanging = dqm->is_hws_hang || r;
 	dqm->sched_running = false;
+	if (hanging) {
+		loonggpu_cpipe_quarantine_resources(dqm->dev->adev);
+		dqm_unlock(dqm);
+		return r ?: -EIO;
+	}
 
 	pm_release_ib(&dqm->packet_mgr);
 
@@ -908,6 +1025,9 @@ static int destroy_queue_cpsch(struct device_queue_manager *dqm,
 	uint64_t sdma_val = 0;
 	struct kcd_process_device *pdd = qpd_to_pdd(qpd);
 
+	if (loonggpu_cpipe_resources_quarantined(dqm->dev->adev))
+		return -EBUSY;
+
 	/* Get the SDMA queue stats */
 	if (q->properties.type == KCD_QUEUE_TYPE_SDMA) {
 		retval = read_sdma_queue_counter((uint64_t __user *)q->properties.read_ptr,
@@ -929,8 +1049,8 @@ static int destroy_queue_cpsch(struct device_queue_manager *dqm,
 
 	if (qpd->is_debug) {
 		/*
-		 * error, currently we do not allow to destroy a queue
-		 * of a currently debugged process
+		 * The queue of a process that is being debugged cannot be
+		 * destroyed.
 		 */
 		retval = -EBUSY;
 		goto failed_try_destroy_debugged_queue;
@@ -1018,6 +1138,9 @@ static int process_termination_cpsch(struct device_queue_manager *dqm,
 		KCD_UNMAP_QUEUES_FILTER_DYNAMIC_QUEUES;
 	bool found = false;
 
+	if (loonggpu_cpipe_resources_quarantined(dqm->dev->adev))
+		return -EBUSY;
+
 	retval = 0;
 
 	dqm_lock(dqm);
@@ -1076,9 +1199,8 @@ static int process_termination_cpsch(struct device_queue_manager *dqm,
 	}
 	dqm_unlock(dqm);
 
-	/* Outside the DQM lock because under the DQM lock we can't do
-	 * reclaim or take other locks that others hold while reclaiming.
-	 */
+	/* Outside the DQM lock: it must not nest with reclaim, or with any
+	 * lock a reclaimer holds. */
 	if (found)
 		kcd_dec_compute_active(dqm->dev);
 
@@ -1131,6 +1253,7 @@ static int allocate_hiq_sdma_mqd(struct device_queue_manager *dqm)
 struct device_queue_manager *device_queue_manager_init(struct kcd_node *dev)
 {
 	struct device_queue_manager *dqm;
+	int j;
 
 	pr_debug("Loading device queue manager\n");
 
@@ -1200,6 +1323,11 @@ struct device_queue_manager *device_queue_manager_init(struct kcd_node *dev)
 	}
 
 out_free:
+	for (j = 0; j < KCD_MQD_TYPE_MAX; j++) {
+		kfree(dqm->mqd_mgrs[j]);
+		dqm->mqd_mgrs[j] = NULL;
+	}
+	kfree(dqm->allocated_queues);
 	kfree(dqm);
 	return NULL;
 }
@@ -1214,6 +1342,11 @@ static void deallocate_hiq_sdma_mqd(struct kcd_node *dev,
 
 void device_queue_manager_uninit(struct device_queue_manager *dqm)
 {
+	cancel_work_sync(&dqm->hw_exception_work);
+	if (loonggpu_cpipe_resources_quarantined(dqm->dev->adev)) {
+		pr_err("Retaining DQM resources until CPIPE reset or device power-off\n");
+		return;
+	}
 	dqm->ops.stop(dqm);
 	dqm->ops.uninitialize(dqm);
 	deallocate_hiq_sdma_mqd(dqm->dev, &dqm->hiq_sdma_mqd);
@@ -1389,6 +1522,8 @@ int suspend_queues(struct kcd_process *p,
 
 	if (IS_ERR(queue_ids))
 		return PTR_ERR(queue_ids);
+	if (!queue_ids)
+		return -EINVAL;
 
 	/* mask all queues as invalid.  umask on successful request */
 	q_array_invalidate(num_queues, queue_ids);
