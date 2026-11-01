@@ -56,6 +56,11 @@ extern "C" {
 #define DRM_LOONGGPU_SCHED			0x15
 #define DRM_LOONGGPU_HWSEMA_OP		0x16
 
+#define DRM_LOONGGPU_USERQ		0x1b
+#define DRM_LOONGGPU_CTX_STATE3		0x1c
+/* Completion and retirement query; see drm_loonggpu_fence_status_in below. */
+#define DRM_LOONGGPU_FENCE_STATUS		0x1d
+
 #define DRM_LOONGGPU_LAYER_DISPLAY	0x17
 #define DRM_LOONGGPU_LAYER_ZOOM		0x18
 #define DRM_LOONGGPU_LAYER_TILE		0x19
@@ -81,6 +86,9 @@ extern "C" {
 #define DRM_IOCTL_LOONGGPU_FENCE_TO_HANDLE DRM_IOWR(DRM_COMMAND_BASE + DRM_LOONGGPU_FENCE_TO_HANDLE, union drm_loonggpu_fence_to_handle)
 #define DRM_IOCTL_LOONGGPU_SCHED		DRM_IOW(DRM_COMMAND_BASE + DRM_LOONGGPU_SCHED, union drm_loonggpu_sched)
 #define DRM_IOCTL_LOONGGPU_HWSEMA_OP	DRM_IOWR(DRM_COMMAND_BASE + DRM_LOONGGPU_HWSEMA_OP, struct drm_loonggpu_hw_sema)
+#define DRM_IOCTL_LOONGGPU_USERQ	DRM_IOWR(DRM_COMMAND_BASE + DRM_LOONGGPU_USERQ, union drm_loonggpu_userq)
+#define DRM_IOCTL_LOONGGPU_CTX_STATE3	DRM_IOWR(DRM_COMMAND_BASE + DRM_LOONGGPU_CTX_STATE3, struct drm_loonggpu_ctx_state3)
+#define DRM_IOCTL_LOONGGPU_FENCE_STATUS	DRM_IOWR(DRM_COMMAND_BASE + DRM_LOONGGPU_FENCE_STATUS, union drm_loonggpu_fence_status)
 
 #define DRM_IOCTL_LOONGGPU_LAYER_DISPLAY	DRM_IOWR(DRM_COMMAND_BASE + DRM_LOONGGPU_LAYER_DISPLAY, struct drm_loonggpu_layer_display)
 #define DRM_IOCTL_LOONGGPU_LAYER_ZOOM	DRM_IOWR(DRM_COMMAND_BASE + DRM_LOONGGPU_LAYER_ZOOM, struct drm_loonggpu_layer_zoom)
@@ -190,7 +198,7 @@ union drm_loonggpu_gem_create {
 struct drm_loonggpu_bo_list_in {
 	/** Type of operation */
 	__u32 operation;
-	/** Handle of list or 0 if we want to create one */
+	/** Handle of the list, or 0 to create one */
 	__u32 list_handle;
 	/** Number of BOs in list  */
 	__u32 bo_number;
@@ -239,6 +247,12 @@ union drm_loonggpu_bo_list {
 #define LOONGGPU_CTX_QUERY2_FLAGS_VRAMLOST (1<<1)
 /* indicate some job from this context once cause gpu hang */
 #define LOONGGPU_CTX_QUERY2_FLAGS_GUILTY   (1<<2)
+/* The device is not accepting new work; callers must not recycle old
+ * mappings or interpret an old sequence as a successful completion. */
+#define LOONGGPU_CTX_QUERY2_FLAGS_DEVICE_LOST (1<<3)
+/* A recovery coordinator is active; results from the old epoch remain
+ * provisional until the next admission epoch is published. */
+#define LOONGGPU_CTX_QUERY2_FLAGS_RECOVERY_PENDING (1<<4)
 
 /* Context priority level */
 #define LOONGGPU_CTX_PRIORITY_UNSET       -2048
@@ -277,6 +291,119 @@ union drm_loonggpu_ctx_out {
 union drm_loonggpu_ctx {
 	struct drm_loonggpu_ctx_in in;
 	union drm_loonggpu_ctx_out out;
+};
+
+/* Typed health query: reports the epoch identities that QUERY_STATE2 does not
+ * and reuses its LOONGGPU_CTX_QUERY2_FLAGS_* bits. */
+#define LOONGGPU_CTX_STATE3_DOMAIN_GFX	(1u << 0)
+#define LOONGGPU_CTX_STATE3_DOMAIN_XDMA	(1u << 1)
+#define LOONGGPU_CTX_STATE3_DOMAIN_CPIPE	(1u << 2)
+#define LOONGGPU_CTX_STATE3_ADMISSION_OPEN		0u
+#define LOONGGPU_CTX_STATE3_ADMISSION_CLOSED	1u
+#define LOONGGPU_CTX_STATE3_ADMISSION_RESTORING	2u
+#define LOONGGPU_CTX_STATE3_ADMISSION_OFFLINE	3u
+
+struct drm_loonggpu_ctx_state3 {
+	/** Context handle to query. */
+	__u32 ctx_id;
+	/** LOONGGPU_CTX_QUERY2_FLAGS_* since the context was created. */
+	__u32 flags;
+	/** Reset epoch of the device at the time of this query. */
+	__u64 reset_epoch;
+	/** Admission epoch the answer was produced in. */
+	__u64 admission_epoch;
+	/** LOONGGPU_CTX_STATE3_ADMISSION_* */
+	__u32 admission_state;
+	/** Bitmask of LOONGGPU_CTX_STATE3_DOMAIN_*, currently reported as 0. */
+	__u32 quiesced_domains;
+	/** Resets since the context's reset epoch. */
+	__u32 hangs;
+	__u32 pad;
+};
+
+/*
+ * Completion and retirement, for one (context, ring, sequence) triple.
+ *
+ * LOONGGPU_WAIT_CS answers "has this job finished", and it blocks.  Reusing a
+ * buffer needs a different question - "can the engine still touch what this
+ * submission named" - and needs it without blocking.  This command answers the
+ * second question for a sequence number returned in drm_loonggpu_cs_out.handle
+ * (or ~0ull for the newest one).
+ *
+ * LOONGGPU_FENCE_RETIRED is the only fact in this driver that authorises
+ * reassigning the memory a submission named: the engine finished it, its
+ * command buffer has been fetched for the last time, and nothing it reads or
+ * writes is still in flight.  A failed or reset-cancelled submission never
+ * reports it.
+ *
+ * "Finished" is the pipe's own report - the writeback word the command
+ * processor stamps, read from the end-of-pipe interrupt or by the fallback
+ * timer when that interrupt was lost.  A lost interrupt costs latency, not
+ * retirement.
+ *
+ * A fence the driver ends by force - a ring reset, a TDR, a driver stop -
+ * carries -ETIME and says nothing about how far the pipe got.  A later
+ * completion on the same ring does, because a ring executes in order, and that
+ * is what 'confirmed' below carries: every sequence at or below it has
+ * drained.  It covers the forced case only.
+ *
+ * So reuse is answerable in two ways, and no third one:
+ *
+ *   flags & LOONGGPU_FENCE_RETIRED   this submission's own completion was seen
+ *   seq_no <= confirmed              a later completion on the same ring, in
+ *                                    the same reset epoch, proves it drained
+ *
+ * It does NOT mean the writes are visible to the CPU (the platform is not
+ * coherent; use DRM_IOCTL_LOONGGPU_GEM_WAIT_IDLE before reading GPU output),
+ * it does not authorise freeing memory that still has CPU users or mappings,
+ * and it is never reported for an imported, exported or scanout object, whose
+ * other users are outside this driver's view.
+ *
+ * The query is idempotent and never blocks: it reports the facts as they are
+ * now, so a caller polls it (or calls it after WAIT_CS) rather than waiting.
+ */
+#define LOONGGPU_FENCE_RETIRED		(1u << 0)
+#define LOONGGPU_FENCE_ERROR		(1u << 1)
+/* Advisory: admitted before the current reset epoch.  The completion, if any,
+ * belongs to a device state that no longer exists. */
+#define LOONGGPU_FENCE_EPOCH_STALE	(1u << 2)
+/* Advisory: VRAM was lost since the submission was admitted. */
+#define LOONGGPU_FENCE_VRAM_LOST	(1u << 3)
+/* The sequence has aged out of the bounded per-context history; the answer
+ * comes from a sticky watermark and may only say "known compliant". */
+#define LOONGGPU_FENCE_HISTORY_EVICTED	(1u << 4)
+/* The device is not executing; nothing new will complete or retire. */
+#define LOONGGPU_FENCE_DEVICE_LOST	(1u << 5)
+
+struct drm_loonggpu_fence_status_in {
+	__u32	ctx_id;
+	__u32	ip_type;
+	__u32	ip_instance;
+	__u32	ring;
+	/** Sequence returned in drm_loonggpu_cs_out.handle, or ~0ull. */
+	__u64	seq_no;
+	/** Must be zero. */
+	__u64	flags;
+};
+
+struct drm_loonggpu_fence_status_out {
+	/** LOONGGPU_FENCE_* */
+	__u32	flags;
+	/** 0, or the execution error of a failed submission. */
+	__s32	error;
+	/** Reset epoch the sequence was admitted in. */
+	__u64	seq_epoch;
+	/** Reset epoch of the device at the time of this query. */
+	__u64	current_epoch;
+	/** Largest sequence on this ring, in this epoch, whose drain has been
+	 * proven - by its own completion or by a later one.  Monotone while the
+	 * epoch holds; see the comment above.  0 when nothing is proven yet. */
+	__u64	confirmed;
+};
+
+union drm_loonggpu_fence_status {
+	struct drm_loonggpu_fence_status_in in;
+	struct drm_loonggpu_fence_status_out out;
 };
 
 /* vm ioctl */
@@ -369,7 +496,7 @@ struct drm_loonggpu_gem_userptr {
 struct drm_loonggpu_gem_metadata {
 	/** GEM Object handle */
 	__u32	handle;
-	/** Do we want get or set metadata */
+	/** Whether to get or set the metadata */
 	__u32	op;
 	struct {
 		/** For future use, no flags defined so far */
@@ -528,6 +655,7 @@ struct drm_loonggpu_gem_va {
 };
 
 #define LOONGGPU_HW_IP_GFX          0
+#define LOONGGPU_HW_IP_COMPUTE      1
 #define LOONGGPU_HW_IP_DMA          2
 #define LOONGGPU_HW_IP_DPIPE        5
 #define LOONGGPU_HW_IP_EPIPE        6
@@ -535,6 +663,82 @@ struct drm_loonggpu_gem_va {
 #define LOONGGPU_HW_IP_NUM          11
 
 #define LOONGGPU_HW_IP_INSTANCE_MAX_COUNT 1
+
+/*
+ * User-mode compute queues (LG200/LG210 CPIPE).
+ *
+ * Compute on these parts is not driven by a kernel command ring: the queue
+ * lives in userspace-owned memory and the firmware consumes MCS command
+ * streams written there.  The producer derives those streams from dispatch
+ * state; it does not copy AQL records into the ring.  This interface creates
+ * such a queue, hands the firmware its MQD, and rings the doorbell.  The shape
+ * (op / ip_type / queue geometry / doorbell) mirrors AMDGPU_USERQ, which is
+ * what userspace compute frontends already implement.
+ *
+ * The command stream itself is written by userspace into queue_va.  The kernel
+ * never inspects it on the DOORBELL path; it only publishes the new write
+ * pointer, which keeps the data path the same shape as the /dev/kcd compute
+ * path.
+ */
+#define LOONGGPU_USERQ_OP_CREATE	1
+#define LOONGGPU_USERQ_OP_FREE		2
+#define LOONGGPU_USERQ_OP_DOORBELL	3
+
+/* Queue size bounds in bytes; the size must be a power of two. */
+#define LOONGGPU_USERQ_MIN_SIZE		4096
+#define LOONGGPU_USERQ_MAX_SIZE		(1u << 20)
+#define LOONGGPU_USERQ_INDEX_SIZE	64
+
+/**
+ * struct drm_loonggpu_userq_in - input for DRM_IOCTL_LOONGGPU_USERQ
+ */
+struct drm_loonggpu_userq_in {
+	/** @op: LOONGGPU_USERQ_OP_* */
+	__u32 op;
+	/**
+	 * @queue_id: For OP_CREATE this is an output (see
+	 * drm_loonggpu_userq_out).  For OP_FREE / OP_DOORBELL it selects the
+	 * queue returned by OP_CREATE.
+	 */
+	__u32 queue_id;
+	/** @ip_type: LOONGGPU_HW_IP_* selecting the engine. */
+	__u32 ip_type;
+	__u32 _pad;
+	/**
+	 * @queue_va: GPU virtual address of the MCS ring, after a separate
+	 * 64-byte index block immediately preceding it.  The write index is at
+	 * queue_va - LOONGGPU_USERQ_INDEX_SIZE and the read index is 8 bytes
+	 * after that.  Both regions must stay mapped for the queue's lifetime.
+	 */
+	__u64 queue_va;
+	/**
+	 * @queue_size: Size of the ring in bytes.  Power of two between
+	 * LOONGGPU_USERQ_MIN_SIZE and LOONGGPU_USERQ_MAX_SIZE.
+	 */
+	__u64 queue_size;
+	/**
+	 * @wptr: For OP_DOORBELL, the new packet write pointer in bytes.
+	 * Ignored for OP_CREATE / OP_FREE.
+	 */
+	__u64 wptr;
+};
+
+/**
+ * struct drm_loonggpu_userq_out - output for DRM_IOCTL_LOONGGPU_USERQ
+ */
+struct drm_loonggpu_userq_out {
+	/** @queue_id: Handle of the created queue (OP_CREATE). */
+	__u32 queue_id;
+	__u32 _pad;
+};
+
+/**
+ * union drm_loonggpu_userq - argument of DRM_IOCTL_LOONGGPU_USERQ
+ */
+union drm_loonggpu_userq {
+	struct drm_loonggpu_userq_in in;
+	struct drm_loonggpu_userq_out out;
+};
 
 #define LOONGGPU_CHUNK_ID_IB		0x01
 #define LOONGGPU_CHUNK_ID_FENCE		0x02
@@ -1015,11 +1219,11 @@ struct drm_loonggpu_info_vce_clock_table {
 #define       LOONGGPU_HW_SEMA_PUT         2
 
 struct drm_loonggpu_hw_sema {
-    /*get or set sema*/
+    /* semaphore id */
     __u64 id;
-    /*resv for next feature*/
+    /* reserved for a future feature */
     __u32 ctx_id;
-     /*ops*/
+    /* LOONGGPU_HW_SEMA_GET or LOONGGPU_HW_SEMA_PUT */
     __u32 ops;
 };
 
