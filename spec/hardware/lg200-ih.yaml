@@ -1,0 +1,40 @@
+# LG2XX interrupt ring (IH) and MMU invalidate.
+# Source: prototype include/loonggpu.h, loonggpu/loonggpu_ih.c and
+# loonggpu/loonggpu_mmu.c.  [CODE] unless noted; the manual does not document
+# these registers.
+host_int:
+  register: 0x88
+  bits:
+    rptr:   "11:0  host consumption pointer, IV units (write: value >> 2)"
+    ack:    "27:16 controller-accepted pointer"
+    afull:  29
+    ack1:   30
+    clear:  31
+  wptr: "read bits[11:0] of HOST_INT, multiply by 4 for the dword offset (16 for bytes)"
+ih:
+  ring_size_bytes: 32768
+  iv_bytes: 16
+  iv_dwords: 4
+  iv_header: { src_id: "7:0", pasid: "23:8", vmid: "31:28" }
+  program:
+    cmd: "ICMD32(MOP_EXC=9, SOP_EXC_HBEQ=4, flags)"
+    flags:
+      enable: "1 << 0"
+      size_2048: "0xb << 4"
+      umap: "1 << 8"
+      vmid_0: "0 << 9"
+    args: "ring address lo, hi: DMA bus address in UMAP mode, VMID 0 GART VA in MAP mode"
+  clear: "HOST_INT |= 0x80000000, then poll until the bit drops"
+  fault_payload:
+    # Source: prototype loonggpu/loonggpu_mmu.c:1426-1448, where the fault
+    # prescreen decodes exactly this shape.  [CODE] - no public document
+    # describes the MMU fault payload.
+    address: "src_data[1] & 0xFFFF is address[47:32]; src_data[0] is address[31:0]"
+    status: "src_data[1] >> 16"
+    attribution: "src_id 0x20/0x21 name a vmid; vmid 0 is the kernel GART and can not be attributed to a user VM until PASID-keyed queues exist"
+mmu_invalidate:
+  cmd: "ICMD32(MOP_MMU=6, SOP_MMU_FTLB=6)"
+  arg0: "((vmid << 8) | selector | BIT(0))"
+  selector: { vmid: "BIT(0) as 0? see LOONGGPU_MMU_FLUSH_VMID=0", all: "BIT(1)" }
+  dir_ctrl_1t_3lvl: "(4<<26|36<<20) | (11<<16|25<<10) | (11<<6|14<<0)"
+  note: "dir_ctrl matches spec/hardware/lg200-vm.yaml shifts exactly"

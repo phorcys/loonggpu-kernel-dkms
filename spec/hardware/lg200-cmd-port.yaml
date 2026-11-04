@@ -1,0 +1,42 @@
+# LG2XX command port and ring control.
+# Source: prototype include/loonggpu.h [KERNEL]/[CODE], plus the CPIPE/GPIPE
+# BGQ/UBCQ sequences in loonggpu_gfx.c and loonggpu_cpipe.c.
+# The whole block is [CODE] unless a field is marked otherwise: the vendor
+# manual (ch.26) does not document these offsets.
+cmd_port:
+  registers:
+    COMMAND:   0x00
+    STATUS:    0x04
+    ARGUMENT0: 0x08
+    ARGUMENT1: 0x0C
+    RETURN0:   0x10
+    RETURN1:   0x14
+    EC_INT:    0x84
+  status:
+    "NULL": 0x00000000
+    BOOT:  0xB007B007
+    DONE:  0xD02ED02E
+    RUN:   0xFFFF0000
+  protocol: "poll STATUS==DONE; write ARG0/ARG1, COMMAND, then EC_INT=1; poll DONE; result = RETURN1:RETURN0"
+  serialisation: "one global command port; the caller holds a mutex"
+icmd32:
+  encoding: "((mop & 0xFF) | ((sop & 0xFF) << 8))"
+  mops: { GPIPE: 1, BPIPE: 2, CPIPE: 3, XDMA: 4, SYNC: 5, MMU: 6, ZIP: 7 }
+  sops:
+    GPIPE: { BGQ: 1, GQSZ: 2, UBGQ: 3, RESET: 4 }
+    # vendor include/loonggpu.h LG2XX BPIPE/XDMA queue commands.
+    BPIPE: { BBQ: 1, BQSZ: 2, UBBQ: 3 }
+    XDMA:  { BDQ: 1, DQSZ: 2, UBDQ: 3 }
+    CPIPE: { BCQ: 1, CQSZ: 2, UBCQ: 3, BCDB: 4, UBCDB: 5 }
+    SYNC:  { CSYNC: 3 }
+    MMU:   { MMUEN: 1, UDIR: 2, USAFE: 3, UPG: 4, UEXP: 5, FTLB: 6, UVMADDR: 7, UVMSZ: 8, RETRY: 9 }
+rings:
+  gpipe: { cb_wptr: 0x18, cb_rptr: 0x1c }
+  cpipe: { cb_wptr: 0x38, cb_rptr: 0x3c }
+  # LG2XX offsets: vendor include/loonggpu.h, not the earlier-generation block.
+  bpipe: { cb_wptr: 0x30, cb_rptr: 0x34 }
+  xdma:  { cb_wptr: 0x20, cb_rptr: 0x24 }
+  # Historical prototype configuration, not a hardware size or v2 default.
+  prototype_size_bytes: 65536
+  bind_sequence: [UBGQ, BGQ, GQSZ, "wptr=0", "rptr=0"]
+  note: "CB_WPTR/CB_RPTR are MMIO byte offsets; the ring VA is passed to BGQ as two 32-bit arguments"

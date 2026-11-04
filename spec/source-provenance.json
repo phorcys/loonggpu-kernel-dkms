@@ -1,0 +1,22 @@
+{
+  "scope": "LG2XX ring offsets and queue command numbers; vendor firmware packet and MQD layout comparison. This does not prove execution on LG200 or LG210.",
+  "source_repository": "loonggpu-dkms-vendor",
+  "revision": "a632f5b1cde8f107585386ab6e88fbb76ae1ee37",
+  "files": {
+    "include/loonggpu.h": "3cc5b57e3c232b54bb79995b9e8949daf2bf4c4b2c2e524766c4c6113afccdf7",
+    "lgkcd/kcd_pm_headers_lg2xx.h": "ec87d9c01c2cd0c17654ee34b4c0762f159dc767573e1f9713ffaa5a48eb7f17",
+    "lgkcd/kcd_mqd_manager_lg2xx.h": "71edbdbd4e6c033e71ac1d72352fb1d506b2ac37558e4228a3b75ebb41e4f2b8",
+    "include/loonggpu_ids.h": "3afb48e95f92999398643329563e4485160257be37a56d2bebdadd5b6e0318e9"
+  },
+  "v2_wb32": {
+    "source": "gpu/loonggpu_fwq.c:loonggpu_fwq_emit_wb32",
+    "revision": "f28d910e77a4d338ac9923dbbfc7980141a202bc",
+    "scope": "4-DW encoder implementation; not attributed to vendor HIQ structs or new hardware evidence"
+  },
+  "v2_vmid_pool": {
+    "revision": "01777886346467d27abb1f755330f12c6121e661",
+    "source": "gpu/loonggpu_ids.h",
+    "scope": "Current v2 software pool has eight slots; not an independent hardware limit or evidence that vendor shares the same namespace."
+  },
+  "vendor_vmid_note": "The pinned vendor header declares LOONGGPU_NUM_VMID=4; no inference here equates its scheduling pool with the manual process count or proves all v2 VMIDs admissible."
+}

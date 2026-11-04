@@ -1,0 +1,54 @@
+# LG2XX stream command (SCMD32) encoding and the firmware queue packets.
+# Source: prototype include/loonggpu_scmd.h and lgkcd/kcd_pm_headers_lg2xx.h,
+# both [KERNEL]/[CODE] evidence; the encoding is shared by the KGD emitters and
+# the KCD packet manager, so it is one ABI, not two.
+encoding:
+  word: "op[7:0] | cfg[31:8]"
+  formula: "((op & 0xFF) | ((cfg & 0xFFFFFF) << 8))"
+opcodes:
+  NOP: 0x00
+  STSCFG: 0x01
+  SBMT: 0x03
+  VMID: 0x0F
+  WB32: 0x10
+  WB64: 0x11
+  ENVT: 0x12
+  INTR: 0x14
+  DBAR: 0x16
+  IB: 0x80
+  WREG: 0x81
+  POLL: 0x83
+  VM_BIND: 0x84          # [HW-observed, EXP-09] the firmware consumes it
+  MAP_PROCESS: 0xE0
+  MAP_QUEUE: 0xE2
+  UNMAP_QUEUE: 0xE3
+  DOORBELL: 0xE4
+packets:
+  map_process:  { dwords: 10, fields: [cmd32, pasid, reserved, pgd_lo, pgd_hi, tba_lo, tba_hi, tma_lo, tma_hi, dbg_flags] }
+  map_queue:    { dwords: 15, fields: [cmd32, mqd(14 dwords)] }
+  unmap_queue:  { dwords: 3,  fields: [cmd32, filter_type, data] }
+  wb32:         { dwords: 4, fields: [cmd32, addr_lo, addr_hi, value], note: "v2 gpu/loonggpu_fwq.c:loonggpu_fwq_emit_wb32 implementation layout; no new firmware execution claim" }
+  wb64:         { dwords: 5,  fields: [cmd32, addr_lo, addr_hi, value_lo, value_hi], note: "fence writeback uses WB64 (0x11), not a separate query opcode" }
+  doorbell:     { dwords: 3,  fields: [cmd32, pasid, queue_id], note: "carries no wptr; the firmware reads the index from the MQD wr_ptr address" }
+mqd:
+  dwords: 14
+  fields:
+    - { name: base_addr_lo, evidence: CODE }
+    - { name: base_addr_hi, evidence: CODE }
+    - { name: rd_ptr_lo, evidence: "documented: firmware writes the consumed position here" }
+    - { name: rd_ptr_hi, evidence: documented }
+    - { name: wr_ptr_lo, evidence: "documented: firmware reads the new write index here" }
+    - { name: wr_ptr_hi, evidence: documented }
+    - { name: length, evidence: CODE, unit: dwords }
+    - { name: pasid, evidence: "documented: CPIPE interrupt attribution" }
+    - { name: queue_id, evidence: CODE }
+    # The 0x10 active bit has a source: lgkcd/kcd_mqd_manager_lg2xx.c:91,
+    # "m->queue_type = q->type | (q->is_active ? 0x10 : 0x00)"; queue type
+    # values are the KCD enum COMPUTE=0, SDMA=1, HIQ=2 (kcd_priv.h:353-357).
+    # What the bit means to the firmware beyond "may be scheduled" is still
+    # UNRESOLVED; the value itself is not.
+    - { name: queue_type, evidence: "CODE: type | (active ? 0x10 : 0) per kcd_mqd_manager_lg2xx.c:91" }
+    - { name: doorbell_offset, evidence: "CODE: 0 on LG200 (no doorbell aperture)" }
+    - { name: cwsr_lo, evidence: "CODE: LG210 + CWSR only" }
+    - { name: cwsr_hi, evidence: "CODE: LG210 + CWSR only" }
+    - { name: cwsr_size, evidence: "CODE: LG210 + CWSR only" }

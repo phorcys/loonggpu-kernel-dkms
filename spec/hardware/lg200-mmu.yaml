@@ -1,0 +1,47 @@
+# LG2XX MMU register block and per-VMID programming.
+# Source: prototype include/loonggpu_mmu.h and loonggpu/loonggpu_mmu.c.
+# [CODE] evidence; host reads of the 0x10000 block return zero on this part
+# (documented in the prototype), so the driver must never trust a readback.
+registers:
+  GEN_CTRL: 0x10000
+  EXC_CTRL: 0x10004
+  EXADDR_LO: 0x10008
+  EXADDR_HI: 0x1000c
+  SAFE_LO: 0x10010
+  SAFE_HI: 0x10014
+  FLUSH_CTRL: 0x10018
+  MISC_CTRL: 0x1001c
+  PGD_LO: 0x10020
+  PGD_HI: 0x10024
+  DIR_CTRL: 0x100a0
+vmid_pgd:
+  stride: 8
+  address: "PGD_LO + vmid * 8, a 32-bit lo/hi pair written as two WREG packets"
+  # Current v2 software pool (gpu/loonggpu_ids.h), not a separately proven
+  # hardware limit. The vendor include/loonggpu_ids.h array has four entries;
+  # the manual's eight process slots does not by itself equate the namespaces.
+  # Full slot admission/retirement remains a GPUVM implementation obligation.
+  vmids: 8
+  kernel_vmid: 0           # direct-mapped GART, 512M 1-level geometry
+flush:
+  register: FLUSH_CTRL
+  packet: "((vmid << 8) | selector | BIT(0))"
+  selector: { vmid: 0, all: "BIT(1)" }
+dir_ctrl:
+  kernel_512M_1lvl: "(14<<26|0<<20) | (14<<16|0<<10) | (15<<6|14<<0)"
+  client_1T_3lvl: "(4<<26|36<<20) | (11<<16|25<<10) | (11<<6|14<<0)"
+mmu_enable:
+  command: "ICMD32(MOP_MMU=6, SOP_MMU_MMUEN=1)"
+  arg0: "1 | (0x7fff0000 when fault reporting is enabled)"
+  note: "the 0x7fff0000 bits are UNRESOLVED"
+
+# Command arguments, as the prototype issues them.  The config field of an
+# ICMD32i carries the VMID for UPG; every other MMU command leaves it zero and
+# passes its operands in argument 0 (low) and argument 1 (high).
+command_arguments:
+  UEXP:  { cfg: 0, arg0: 3, arg1: 0 }
+  UDIR:  { cfg: 0, arg0: "page directory low 32 bits", arg1: "page directory high 32 bits" }
+  USAFE: { cfg: 0, arg0: "safe address low 32 bits", arg1: "safe address high 32 bits" }
+  UPG:   { cfg: "vmid", arg0: "dir_ctrl geometry word", arg1: 0 }
+  MMUEN: { cfg: 0, arg0: "enable | fault-reporting bits", arg1: "~1" }
+  FTLB:  { cfg: 0, arg0: "flush packet", arg1: 0 }

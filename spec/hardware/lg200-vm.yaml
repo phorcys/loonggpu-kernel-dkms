@@ -1,0 +1,32 @@
+# LG200 GPU virtual memory / page-table geometry.
+# Source labels: [VENDOR-DOC] 2K3000/3B6000M manual ch.26, [HW] prototype observation.
+family: LG200
+va_bits: 40                  # [VENDOR-DOC] 40-bit virtual address space
+processes: 8                 # [VENDOR-DOC] 8 graphics/compute processes; not independently a VMID namespace limit
+gpu_page_shift: 14           # [HW] 16 KiB page
+gpu_page_size: 16384
+pte_size_bytes: 8
+pte_index_bits: 11           # 2048 PTEs per table (16 KiB table)
+levels: 3
+level:
+  # shift = bit position of this level's index in the VA
+  # bits  = number of index bits at this level
+  - { name: DIR0, shift: 36, bits: 4 }
+  - { name: DIR1, shift: 25, bits: 11 }
+  - { name: DIR2, shift: 14, bits: 11 }
+pte:
+  # The previous 0x000000fffffff000 confused client VA width with the PTE
+  # physical/routing payload, and even included bits 13:12 despite 16 KiB pages.
+  # gpu/loonggpu_pte.h preserves bits 63:14 as a software encoding rule; the
+  # observed non-RAM VRAM path requires bit 48. Neither proves all high bits
+  # are implemented by hardware. Do not generate a purported hardware mask.
+  address_mask: UNRESOLVED
+  # Only bit0 has been observed to mark a present entry ([HW] 0x403d97c001).
+  valid_bit: 0
+  # The remaining flag bits are UNRESOLVED: the prototype's encoder uses
+  # additional bits, but no readback or hardware experiment has established
+  # their meaning.  Do not encode them until the spec phase closes this.
+  unresolved_flags:
+    - "write"
+    - "exec"
+    - "cache_policy"
