@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT
+#
+# LoongGPU DRM driver.
+#
+# The driver owns both PCI functions of the card (the GPU and the display
+# controller) and one DRM device; it depends on the TTM memory manager, the
+# GPU scheduler, and the GPUVM/exec helpers that the vm_bind and submit paths
+# are built on.
+
+config DRM_LOONGGPU
+	tristate "Loongson LoongGPU (LG200) graphics"
+	depends on DRM && PCI
+	depends on LOONGARCH || ARM64
+	depends on PAGE_SIZE_16KB
+	select DRM_KMS_HELPER
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DP_HELPER
+	select DRM_CLIENT_SELECTION
+	select BACKLIGHT_CLASS_DEVICE
+	select DRM_SCHED
+	select DRM_TTM
+	select DRM_TTM_HELPER
+	select DRM_GPUVM
+	select DRM_EXEC
+	help
+	  Choose this option for Loongson LG200 graphics with 16 KiB CPU pages.
+	  The current GART and GPUVM implementations require CPU and GPU page
+	  sizes to match; other page sizes are not supported. It provides
+	  modesetting for the display controller and the render/compute engine
+	  used by the Mesa Vulkan driver.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called loonggpu.
+
+config DRM_LOONGGPU_DEBUG
+	bool "Enable experimental LoongGPU display overrides"
+	depends on DRM_LOONGGPU
+	help
+	  Expose display bring-up parameters for PHY, timing, DDC, interrupt
+	  selection and firmware-register comparisons. These parameters can
+	  disrupt output and are for controlled hardware diagnosis only.
+	  They are set at module load (boot for a built-in driver), never
+	  writable through sysfs while display commits or resume are running.
+	  Normal builds keep the validated defaults and read-only diagnostics.
+	  This does not enable experimental render/compute engine queues.
+
+	  If unsure, say N.
