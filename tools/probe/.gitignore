@@ -1,0 +1,8 @@
+# P0-02 probe artifacts: evidence stays on disk, not in git history.
+.runner.lock
+results/
+# Built probe binaries (make in this directory); sources stay tracked.
+lgprobe
+lgalias
+lgflip
+*.o
