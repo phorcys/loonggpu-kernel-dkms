@@ -591,6 +591,7 @@ static int loonggpu_job_lock_vm(struct loonggpu_job *job, bool nonblock)
 	unsigned long slot_deadline = jiffies + msecs_to_jiffies(loonggpu_job_timeout_ms);
 	unsigned long access_deadline = jiffies + msecs_to_jiffies(LOONGGPU_EXEC_ACCESS_TIMEOUT_MS);
 	bool started = job->prepare_started;
+	unsigned int access_retries = 0;
 	int ret;
 	u32 i;
 
@@ -627,9 +628,19 @@ static int loonggpu_job_lock_vm(struct loonggpu_job *job, bool nonblock)
 				ret = -ETIMEDOUT;
 				break;
 			}
-			usleep_range(1000, 2000);
+			/* EXEC publication normally releases admission within a few
+			 * microseconds. Avoid parking the engine for a millisecond
+			 * on this common, short-lived contention. Longer contention
+			 * retains the existing bounded sleep and timeout. */
+			if (access_retries < 8) {
+				access_retries++;
+				usleep_range(50, 100);
+			} else {
+				usleep_range(1000, 2000);
+			}
 			continue;
 		}
+		access_retries = 0;
 		if (!ring->ready) {
 			ret = -ENODEV;
 		} else if (READ_ONCE(vm->banned)) {
