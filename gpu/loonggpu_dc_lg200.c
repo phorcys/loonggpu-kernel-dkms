@@ -1814,12 +1814,44 @@ static int lg200_hdmi_pll_program_locked(struct loonggpu_dc_hw *hw,
 	return 0;
 }
 
+static void lg200_dc_cursor_move(struct loonggpu_dc_hw *hw, u32 link, int x, int y)
+{
+	u32 dc = lg200_crtc_index(hw, link);
+	const struct loonggpu_dc_cursor_regs *regs = &hw->regs->cursor[dc];
+	u32 old_cfg = loonggpu_dc_read32(hw, regs->cfg);
+	u32 cfg = old_cfg, pos, hot_x = 0, hot_y = 0;
+
+	/* Reference LG200 convention: hotspot skips pixels at the left/top. */
+	if (x < 0) {
+		hot_x = -x;
+		x = 0;
+	}
+	if (y < 0) {
+		hot_y = -y;
+		y = 0;
+	}
+	cfg &= ~(LOONGGPU_CURSOR_DC1 |
+		 (LOONGGPU_CURSOR_HOT_Y_MASK << LOONGGPU_CURSOR_HOT_Y_SHIFT) |
+		 (LOONGGPU_CURSOR_HOT_X_MASK << LOONGGPU_CURSOR_HOT_X_SHIFT));
+	cfg |= LOONGGPU_CURSOR_FORMAT_ARGB8888 | LOONGGPU_CURSOR_MODE_64x64;
+	cfg |= hot_x << LOONGGPU_CURSOR_HOT_X_SHIFT;
+	cfg |= hot_y << LOONGGPU_CURSOR_HOT_Y_SHIFT;
+	if (dc)
+		cfg |= LOONGGPU_CURSOR_DC1;
+	pos = ((u32)y << LOONGGPU_CURSOR_POS_Y_SHIFT) |
+	      ((u32)x << LOONGGPU_CURSOR_POS_X_SHIFT);
+
+	loonggpu_dc_write32(hw, regs->position, pos);
+	if (old_cfg != cfg)
+		loonggpu_dc_write32(hw, regs->cfg, cfg);
+}
+
 static int lg200_dc_cursor_update(struct loonggpu_dc_hw *hw, u32 link,
 				 u64 fb_addr, int x, int y, bool enable)
 {
 	const struct loonggpu_dc_cursor_regs *regs;
 	u32 dc = lg200_crtc_index(hw, link);
-	u32 cfg, pos, hot_x = 0, hot_y = 0;
+	u32 cfg;
 
 	/* Two cursor blocks, indexed by physical DC rather than VBIOS order. */
 	if (dc > 1)
@@ -1847,31 +1879,9 @@ static int lg200_dc_cursor_update(struct loonggpu_dc_hw *hw, u32 link,
 		return 0;
 	}
 
-	/* Reference LG200 convention: hotspot skips pixels at the left/top. */
-	if (x < 0) {
-		hot_x = -x;
-		x = 0;
-	}
-	if (y < 0) {
-		hot_y = -y;
-		y = 0;
-	}
-	cfg &= ~(LOONGGPU_CURSOR_DC1 |
-		 (LOONGGPU_CURSOR_HOT_Y_MASK << LOONGGPU_CURSOR_HOT_Y_SHIFT) |
-		 (LOONGGPU_CURSOR_HOT_X_MASK << LOONGGPU_CURSOR_HOT_X_SHIFT));
-	cfg |= LOONGGPU_CURSOR_FORMAT_ARGB8888 | LOONGGPU_CURSOR_MODE_64x64;
-	cfg |= hot_x << LOONGGPU_CURSOR_HOT_X_SHIFT;
-	cfg |= hot_y << LOONGGPU_CURSOR_HOT_Y_SHIFT;
-	if (dc)
-		cfg |= LOONGGPU_CURSOR_DC1;
-	pos = ((u32)y << LOONGGPU_CURSOR_POS_Y_SHIFT) |
-	      ((u32)x << LOONGGPU_CURSOR_POS_X_SHIFT);
-
 	loonggpu_dc_write32(hw, regs->laddr, lower_32_bits(fb_addr));
 	loonggpu_dc_write32(hw, regs->haddr, upper_32_bits(fb_addr));
-	loonggpu_dc_write32(hw, regs->position, pos);
-	loonggpu_dc_write32(hw, regs->cfg, cfg);
-
+	lg200_dc_cursor_move(hw, link, x, y);
 	return 0;
 }
 
@@ -1897,5 +1907,6 @@ const struct loonggpu_dc_backend_ops loonggpu_dc_lg200_ops = {
 	.plane_disable = lg200_dc_plane_disable,
 	.get_ddc = lg200_dc_get_ddc,
 	.ddc_resume = lg200_dc_ddc_resume,
+	.cursor_move = lg200_dc_cursor_move,
 	.cursor_update = lg200_dc_cursor_update,
 };

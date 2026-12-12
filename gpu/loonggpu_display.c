@@ -519,6 +519,9 @@ static int loonggpu_plane_prepare_fb(struct drm_plane *plane,
 	struct loonggpu_bo *bo;
 	int ret;
 
+	/* Async moves keep the live scanout pin and shadow. */
+	if (new_state->state && new_state->state->async_update)
+		return 0;
 	if (WARN_ON(lg_state->scanout_bo))
 		return -EINVAL;
 	if (!new_state->fb)
@@ -1340,7 +1343,39 @@ static void loonggpu_cursor_atomic_disable(struct drm_plane *plane,
 		DRM_ERROR("DC link %u cursor disable failed\n", dl->link);
 }
 
+static int loonggpu_cursor_async_check(struct drm_plane *plane,
+				       loonggpu_atomic_commit *state, bool flip)
+{
+	struct loonggpu_dc_hw *hw = to_loonggpu(plane->dev)->dc_hw;
+	struct drm_plane_state *old = plane->state;
+	struct drm_plane_state *next = drm_atomic_get_new_plane_state(state, plane);
+
+	if (flip || !state->legacy_cursor_update || !hw || !hw->ops ||
+	    !hw->ops->cursor_move || !old->visible || !next->visible ||
+	    !old->fb || next->fb != old->fb || next->crtc != old->crtc ||
+	    !to_loonggpu_plane_state(old)->scanout_bo)
+		return -EINVAL;
+	return 0;
+}
+
+static void loonggpu_cursor_async_update(struct drm_plane *plane,
+					 loonggpu_atomic_commit *state)
+{
+	struct loonggpu_dc_hw *hw = to_loonggpu(plane->dev)->dc_hw;
+	struct drm_plane_state *next = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_plane_state *live = plane->state;
+	struct loonggpu_display_link *dl = loonggpu_crtc_to_link(live->crtc);
+
+	live->crtc_x = next->crtc_x;
+	live->crtc_y = next->crtc_y;
+	live->src = next->src;
+	live->dst = next->dst;
+	hw->ops->cursor_move(hw, dl->link, live->crtc_x, live->crtc_y);
+}
+
 static const struct drm_plane_helper_funcs loonggpu_cursor_helper_funcs = {
+	.atomic_async_check = loonggpu_cursor_async_check,
+	.atomic_async_update = loonggpu_cursor_async_update,
 	.atomic_check = loonggpu_cursor_atomic_check,
 	.atomic_update = loonggpu_cursor_atomic_update,
 	.atomic_disable = loonggpu_cursor_atomic_disable,
@@ -2272,13 +2307,7 @@ static int loonggpu_display_atomic_check(struct drm_device *drm,
 	int p;
 	u32 i;
 
-	/*
-	 * No asynchronous cursor update is implemented. The legacy ioctl hint
-	 * bypasses flip completion and the helper's wait before old FB cleanup;
-	 * use the normal commit dependencies and vblank wait for cursor updates
-	 * too. This does not establish the cursor's hardware DMA drain contract.
-	 */
-	state->legacy_cursor_update = false;
+	int ret;
 
 	/* Stride and format are shared by both banks, not latched per buffer. */
 	for_each_oldnew_plane_in_state(state, plane, old_plane_state,
@@ -2306,8 +2335,8 @@ static int loonggpu_display_atomic_check(struct drm_device *drm,
 	 * unnecessarily serializes independent displays. The helper rejects any
 	 * attempted routing/enable change without ALLOW_MODESET below.
 	 */
-	if (!state->allow_modeset)
-		return drm_atomic_helper_check(drm, state);
+	if (!state->allow_modeset || state->legacy_cursor_update)
+		goto check;
 
 	for (i = 0; i < disp->count; i++) {
 		struct loonggpu_display_link *dl = &disp->link[i];
@@ -2324,7 +2353,12 @@ static int loonggpu_display_atomic_check(struct drm_device *drm,
 		used |= BIT(dc);
 	}
 
-	return drm_atomic_helper_check(drm, state);
+check:
+	ret = drm_atomic_helper_check(drm, state);
+	/* Only in-place motion can bypass the old framebuffer drain. */
+	if (!state->async_update)
+		state->legacy_cursor_update = false;
+	return ret;
 }
 
 static const struct drm_mode_config_funcs loonggpu_mode_config_funcs = {

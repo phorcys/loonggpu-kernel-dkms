@@ -80,6 +80,7 @@ struct loonggpu_dc_backend_ops {
 	/* Restore DDC routing/controller before reopening EDID transfers. */
 	int (*ddc_resume)(struct loonggpu_dc_hw *hw, u32 link);
 	struct i2c_adapter *(*get_ddc)(struct loonggpu_dc_hw *hw, u32 link);
+	void (*cursor_move)(struct loonggpu_dc_hw *hw, u32 link, int x, int y);
 	int (*cursor_update)(struct loonggpu_dc_hw *hw, u32 link, u64 fb_addr,
 			     int x, int y, bool enable);
 };
