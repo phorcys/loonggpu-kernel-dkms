@@ -206,7 +206,6 @@ struct loonggpu_job {
 	bool scoped;
 	bool implicit_sync;
 	struct drm_loonggpu_exec_ib *ibs;
-	struct loonggpu_vm_ib_snapshot *ib_views;
 	struct loonggpu_mq_mapping *mq_mappings;
 	size_t mq_mapping_count;
 	struct lg200_kernel_descriptor *mq_kd;
@@ -232,6 +231,8 @@ struct loonggpu_job {
 	struct loonggpu_bo **bos;
 	size_t bo_count;
 	bool cpu_sync;
+	/* Zeroed with the job, including any entries not reached on failure. */
+	struct loonggpu_vm_ib_snapshot ib_views[];
 };
 
 static void loonggpu_queue_register_entity(struct loonggpu_queue *queue)
@@ -533,11 +534,8 @@ static void loonggpu_job_release_resources(struct loonggpu_job *job)
 	for (size_t i = 0; i < job->bo_count; i++)
 		drm_gem_object_put(&job->bos[i]->tbo.base);
 	kvfree(job->bos);
-	if (job->ib_views) {
-		for (u32 i = 0; i < job->ib_count; i++)
-			loonggpu_vm_ib_fini(&job->ib_views[i]);
-		kvfree(job->ib_views);
-	}
+	for (u32 i = 0; i < job->ib_count; i++)
+		loonggpu_vm_ib_fini(&job->ib_views[i]);
 	loonggpu_sync_inputs_fini(&job->inputs);
 	loonggpu_job_kernel_deps_fini(job);
 	dma_fence_put(job->vm_state.update);
@@ -2432,7 +2430,7 @@ lock_vm:
 		goto out_out;
 	}
 
-	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	job = kzalloc(struct_size(job, ib_views, args->ib_count), GFP_KERNEL);
 	if (!job) {
 		ret = -ENOMEM;
 		goto out_out;
@@ -2525,11 +2523,6 @@ lock_vm:
 		job->mq_mapping_count = loonggpu_mq_collect_mappings(job, job->mq_mappings);
 	}
 
-	job->ib_views = kvcalloc(job->ib_count, sizeof(*job->ib_views), GFP_KERNEL);
-	if (!job->ib_views) {
-		ret = -ENOMEM;
-		goto out_job;
-	}
 	for (i = 0; i < job->ib_count; i++) {
 		ret = loonggpu_vm_ib_capture(queue->vm, job->ibs[i].addr,
 					    job->ibs[i].size_dw, &job->ib_views[i]);

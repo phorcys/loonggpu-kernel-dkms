@@ -149,6 +149,8 @@ struct loonggpu_vm_ib_snapshot {
 	u32 size_dw;
 	u32 page_count;
 	struct loonggpu_vm_ib_page *pages;
+	/* Most graphics and transfer IBs fit in one GPU page. */
+	struct loonggpu_vm_ib_page first_page;
 	/* Optional single-mapping source for the debug inline-IB path. */
 	struct loonggpu_bo *inline_bo;
 	u64 inline_offset;

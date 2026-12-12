@@ -3162,7 +3162,8 @@ void loonggpu_vm_ib_fini(struct loonggpu_vm_ib_snapshot *snapshot)
 		for (i = 0; i < snapshot->page_count; i++)
 			if (snapshot->pages[i].bo)
 				drm_gem_object_put(&snapshot->pages[i].bo->tbo.base);
-		kvfree(snapshot->pages);
+		if (snapshot->pages != &snapshot->first_page)
+			kvfree(snapshot->pages);
 	}
 	memset(snapshot, 0, sizeof(*snapshot));
 }
@@ -3215,8 +3216,8 @@ int loonggpu_vm_ib_capture(struct loonggpu_vm *vm, u64 addr, u32 size_dw,
 	snapshot->addr = addr;
 	snapshot->size_dw = size_dw;
 	snapshot->page_count = DIV_ROUND_UP_ULL(bytes, LOONGGPU_PAGE_SIZE);
-	snapshot->pages = kvcalloc(snapshot->page_count,
-				  sizeof(*snapshot->pages), GFP_KERNEL);
+	snapshot->pages = snapshot->page_count == 1 ? &snapshot->first_page :
+		kvcalloc(snapshot->page_count, sizeof(*snapshot->pages), GFP_KERNEL);
 	if (!snapshot->pages) {
 		ret = -ENOMEM;
 		goto err;
