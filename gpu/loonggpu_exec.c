@@ -2035,6 +2035,11 @@ static int loonggpu_job_capture_kernel_deps(struct loonggpu_job *job,
 			if (ret < 0)
 				return ret;
 			job->kernel_deps[job->kernel_dep_count++] = dma_fence_get(fence);
+			/* Several BOs may share one producer. Keep every error
+			 * snapshot but only wrap and schedule that fence once. */
+			if (job->kernel_dep_count > 1 &&
+			    job->kernel_deps[job->kernel_dep_count - 2] == fence)
+				continue;
 			ret = loonggpu_job_add_completion_dep(job, fence);
 			if (ret)
 				return ret;
