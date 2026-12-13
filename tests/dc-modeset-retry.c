@@ -58,7 +58,7 @@ struct loonggpu_bo;
 
 struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; };
 
-struct fixture_atomic_commit { int unused; };
+struct fixture_atomic_commit { struct drm_plane_state *old_plane; };
 
 struct drm_bridge { int unused; };
 
@@ -88,6 +88,7 @@ struct hw_ops {
 	int (*cursor_update)(struct loonggpu_dc_hw *hw, u32 link,
 			     u64 address, int x, int y, bool enable);
 	bool (*plane_bank_active)(struct loonggpu_dc_hw *hw, u32 link, u32 bank);
+	void (*cursor_move)(struct loonggpu_dc_hw *hw, u32 link, int x, int y);
 };
 
 struct loonggpu_dc_hw { struct hw_ops *ops; bool irq_installed; u32 link_type[2]; };
@@ -136,7 +137,7 @@ static int link_error, link_calls;
 static bool raster_on, transport_on;
 static bool cursor_in_commit, notified;
 static int disarms;
-static int cursor_calls, cursor_x, cursor_y;
+static int cursor_calls, cursor_moves, cursor_x, cursor_y;
 static bool cursor_enabled;
 static u64 scanout_address;
 
@@ -144,9 +145,8 @@ static struct drm_plane_state *
 drm_atomic_get_old_plane_state(loonggpu_atomic_commit *state,
 				       struct drm_plane *plane)
 {
-	(void)state;
 	(void)plane;
-	return NULL;
+	return state->old_plane;
 }
 
 static int loonggpu_flip_hold_old(struct loonggpu_display_link *dl,
@@ -328,6 +328,13 @@ static int link_enable(struct loonggpu_dc_hw *hw, u32 link, bool on)
 	if (link_error)
 		raster_on = false;
 	return link_error;
+}
+
+static void cursor_move(struct loonggpu_dc_hw *hw, u32 link, int x, int y)
+{
+	cursor_moves++;
+	cursor_x = x;
+	cursor_y = y;
 }
 
 static int cursor_update(struct loonggpu_dc_hw *hw, u32 link,
@@ -562,7 +569,8 @@ static void test_flip_failure(struct loonggpu_dc_hw *hw,
 
 int main(void)
 {
-	struct hw_ops ops = { mode_set, enable, link_enable, plane_update, cursor_update, NULL };
+	struct hw_ops ops = { mode_set, enable, link_enable, plane_update, cursor_update,
+			      NULL, cursor_move };
 	struct loonggpu_dc_hw hw = { .ops = &ops, .irq_installed = true };
 	struct loonggpu_display display = { .vblank_initialized = true,
 		.hardware_vblank = true };
@@ -708,6 +716,33 @@ int main(void)
 	assert(cursor_calls == 1 && cursor_enabled);
 	assert(scanout_address == 0x4000400100ULL);
 	assert(cursor_x == -32 && cursor_y == 100);
+	/* Only an uninterrupted move of the same pinned cursor can skip setup. */
+	for (unsigned int bits = 0; bits < 128; bits++) {
+		struct loonggpu_plane_state old = lg_plane_state;
+		struct drm_framebuffer other = fb;
+
+		old.base.visible = !(bits & 1);
+		if (bits & 2)
+			old.base.crtc = &links[1].crtc;
+		if (bits & 4)
+			old.base.fb = &other;
+		if (bits & 8)
+			old.scanout_bo = &source_bo;
+		crtc_state = (struct drm_crtc_state) {
+			.active = !(bits & 16), .mode_changed = !!(bits & 32),
+		};
+		ops.cursor_move = bits & 64 ? NULL : cursor_move;
+		old.base.crtc_x = 12;
+		state.old_plane = &old.base;
+		cursor_calls = cursor_moves = cursor_x = cursor_y = 0;
+		loonggpu_cursor_atomic_update(&plane, &state);
+		assert(cursor_moves == !bits && cursor_calls == !!bits);
+		assert(cursor_x == -32 && cursor_y == 100);
+		state.old_plane = NULL;
+	}
+	ops.cursor_move = cursor_move;
+	crtc_state = (struct drm_crtc_state) {};
+	puts("Atomic cursor: move without blanking and full update fallbacks PASS");
 	lg_plane_state.scanout_bo = NULL;
 	loonggpu_cursor_atomic_update(&plane, &state);
 	assert(cursor_calls == 1);

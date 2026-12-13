@@ -1285,6 +1285,9 @@ static void loonggpu_cursor_atomic_update(struct drm_plane *plane,
 {
 	struct drm_plane_state *new_state =
 		drm_atomic_get_new_plane_state(state, plane);
+	struct drm_plane_state *old_state =
+		drm_atomic_get_old_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
 	struct loonggpu_device *adev = to_loonggpu(plane->dev);
 	struct loonggpu_dc_hw *hw = adev->dc_hw;
 	struct loonggpu_display_link *dl;
@@ -1314,6 +1317,20 @@ static void loonggpu_cursor_atomic_update(struct drm_plane *plane,
 	}
 
 	loonggpu_plane_copy_shadow(plane, state, new_state);
+	/*
+	 * Native atomic cursor moves also reach this callback. Reprogramming
+	 * the address briefly blanks the LG200 cursor. Check the pinned BO
+	 * too, since the same FB can acquire a new scanout shadow.
+	 */
+	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+	if (hw->ops->cursor_move && old_state && old_state->visible &&
+	    old_state->crtc == new_state->crtc && old_state->fb == new_state->fb &&
+	    to_loonggpu_plane_state(old_state)->scanout_bo == bo &&
+	    crtc_state->active && !drm_atomic_crtc_needs_modeset(crtc_state)) {
+		hw->ops->cursor_move(hw, dl->link, new_state->crtc_x, new_state->crtc_y);
+		return;
+	}
+
 	hw->ops->cursor_update(hw, dl->link,
 			       loonggpu_bo_gpu_offset(bo) + new_state->fb->offsets[0],
 			       new_state->crtc_x, new_state->crtc_y, true);
