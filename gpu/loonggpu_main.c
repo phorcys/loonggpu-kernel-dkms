@@ -196,6 +196,14 @@ module_param_named(take_over_console, loonggpu_take_over_console, bool, 0644);
 MODULE_PARM_DESC(take_over_console,
 		 "Register the fbdev console after firmware framebuffer eviction (default: on)");
 
+/* LG211 shares 7a35 but needs its own firmware and IH encoding. */
+#define LOONGGPU_HWINF 0x8c
+
+static int loonggpu_check_hwinf(u32 hwinf)
+{
+	return (hwinf & 0xfff) == 0x200 ? 0 : -ENODEV;
+}
+
 static int loonggpu_pci_probe(struct pci_dev *pdev,
 			      const struct pci_device_id *id)
 {
@@ -248,8 +256,6 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 		return ret;
 
 	adev->pdev = pdev;
-	adev->family = LOONGGPU_FAMILY_LG200;
-	adev->num_cu = 2;		/* per-SE; the family table owns the truth */
 	adev->va_bits = 40;
 	adev->gpu_page_size = LOONGGPU_PAGE_SIZE;
 	adev->vram_size = SZ_1G;
@@ -295,6 +301,20 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 	ret = drmm_add_action_or_reset(&adev->drm, loonggpu_mmio_fini_action, adev);
 	if (ret)
 		return ret;
+
+	if (pci_resource_len(pdev, 0) < LOONGGPU_HWINF + sizeof(u32))
+		return -ENODEV;
+	adev->hwinf = readl(adev->mmio + LOONGGPU_HWINF);
+	ret = loonggpu_check_hwinf(adev->hwinf);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "unsupported %04x rev %02x HWINF %#x (%s)\n",
+				     pdev->device, pdev->revision, adev->hwinf,
+				     (adev->hwinf & 0xfff) == 0x211 ? "LG211" : "unknown");
+	adev->family = LOONGGPU_FAMILY_LG200;
+	adev->num_cu = 2;
+	dev_info(&pdev->dev, "LG200 %04x rev %02x HWINF %#x\n",
+		 pdev->device, pdev->revision, adev->hwinf);
 
 	/*
 	 * VMID 0 is the kernel's GART and must be marked used before any user

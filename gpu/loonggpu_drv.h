@@ -94,6 +94,7 @@ struct loonggpu_device {
 
 	/* Discovered capabilities; the only place code may branch on them. */
 	u32 family;
+	u32 hwinf;
 	u32 num_cu;
 	u32 va_bits;
 	u64 gpu_page_size;

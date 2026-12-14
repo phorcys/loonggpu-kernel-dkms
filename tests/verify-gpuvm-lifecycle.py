@@ -42,3 +42,6 @@ run("mmu-lifecycle-v2.c",
     mmu[mmu.index("#define LOONGGPU_MMU_RETRY_BUDGET"):mmu.index("/* Shared host facts")],
     {"fault-type.inc": ih[ih.index("struct loonggpu_iv {"):ih.index("/* Software storage")] +
      drv[drv.index("struct loonggpu_mmu_fault_req {"):drv.index("/* Faults a single")]})
+
+main = (gpu / "loonggpu_main.c").read_text()
+run("chip-v2.c", extract_function(main, "loonggpu_check_hwinf"), {})
