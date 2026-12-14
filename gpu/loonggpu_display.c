@@ -2114,18 +2114,11 @@ static u32 loonggpu_crtc_get_vblank_counter(struct drm_crtc *crtc)
 	struct loonggpu_device *adev = to_loonggpu(crtc->dev);
 	struct loonggpu_dc_hw *hw = adev->dc_hw;
 	struct loonggpu_display_link *dl = loonggpu_crtc_to_link(crtc);
-	u32 dc;
 
-	/* A DC without a register layer (a generation whose init failed) has no
-	 * counter to read; report 0 instead of dereferencing a NULL table. */
-	if (!hw || !hw->regs || !hw->mmio ||
+	if (!hw || !hw->ops || !hw->ops->vblank_counter ||
 	    !adev->display->hardware_vblank)
 		return 0;
-
-	/* The counter is a per-DC register (0xD8 + 0x400 * dc). */
-	dc = loonggpu_dc_crtc_index(hw->link_type, dl->link);
-
-	return loonggpu_dc_read32(hw, hw->regs->crtc[dc].vsync_counter);
+	return hw->ops->vblank_counter(hw, dl->link);
 }
 
 static int loonggpu_crtc_enable_vblank(struct drm_crtc *crtc)
@@ -2447,7 +2440,7 @@ static void loonggpu_display_irq_fini(struct loonggpu_display *disp,
 {
 	loonggpu_dc_irq_quiesce(hw);
 	if (hw && hw->irq_installed) {
-		free_irq(hw->irq, disp);
+		hw->ops->irq_remove(hw, disp);
 		hw->irq_installed = false;
 	}
 }
@@ -2486,31 +2479,18 @@ static void loonggpu_display_irq_init(struct loonggpu_display *disp,
 	if (!loonggpu_dc_irq)
 		return;
 
-	/* The PCI core may have assigned the line after dc_hw_init(). */
-	if (hw && hw->pdev && hw->pdev->irq > 0)
-		hw->irq = hw->pdev->irq;
-	/* Keep the freshness flag in step with the line we are about to use: a
-	 * late-assigned line would otherwise be rejected by a flag sampled before
-	 * it appeared, and the warning below would blame the wrong cause. */
-	if (hw)
-		hw->irq_vectors = hw->irq > 0;
-	if (!hw || hw->irq <= 0) {
-		dev_warn(drm->dev, "DC irq requested but no line is available\n");
+	if (!hw || !hw->ops || !hw->ops->irq_install || !hw->ops->irq_remove)
 		return;
-	}
-
-	/* The display function has a dedicated INTx line on this platform. */
-	ret = request_irq(hw->irq, loonggpu_dc_irq_handler, 0,
-			  "loonggpu-dc", disp);
+	ret = hw->ops->irq_install(hw, loonggpu_dc_irq_handler, disp);
 	if (ret) {
 		dev_warn(drm->dev, "DC irq %d request failed: %d (using vblank timers)\n",
 			 hw->irq, ret);
 		return;
 	}
 	hw->irq_installed = true;
-	if (loonggpu_dc_vblank && disp->count) {
+	if (loonggpu_dc_vblank && disp->count && hw->ops->vblank_counter) {
 		disp->hardware_vblank = true;
-		drm->max_vblank_count = U32_MAX;
+		drm->max_vblank_count = hw->ops->max_vblank_count;
 	}
 
 	if (loonggpu_dc_hpd_irq) {

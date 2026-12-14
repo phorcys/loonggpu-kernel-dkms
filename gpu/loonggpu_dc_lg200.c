@@ -1893,8 +1893,62 @@ static struct i2c_adapter *lg200_dc_get_ddc(struct loonggpu_dc_hw *hw, u32 link)
 	return loonggpu_dc_i2c_adapter(hw->ddc[link]);
 }
 
+/* Mask device sources independently of Linux IRQ ownership. */
+static void lg200_irq_quiesce(struct loonggpu_dc_hw *hw)
+{
+	unsigned long flags;
+	u32 intr, enable;
+
+	if (!hw || !hw->regs || !hw->mmio)
+		return;
+
+	spin_lock_irqsave(&hw->irq_lock, flags);
+	intr = loonggpu_dc_read32(hw, hw->regs->global.intr);
+	enable = loonggpu_dc_read32(hw, hw->regs->global.intr_en);
+	/* AUX uses upper bits of 0xe0; only the four HPD enables belong here. */
+	loonggpu_dc_write32(hw, hw->regs->global.intr_en,
+			    enable & ~LOONGGPU_DC_IRQ1_MASK);
+	loonggpu_dc_write32(hw, hw->regs->global.intr, 0);
+	loonggpu_dc_write32(hw, hw->regs->global.intr_1, LOONGGPU_DC_IRQ1_MASK);
+	loonggpu_dc_write32(hw, hw->regs->global.intr,
+			    intr & LOONGGPU_DC_IRQ_STATUS_MASK);
+	/* Flush masking and acknowledgment before request_irq()/free_irq(). */
+	loonggpu_dc_read32(hw, hw->regs->global.intr);
+	spin_unlock_irqrestore(&hw->irq_lock, flags);
+}
+
+static int lg200_irq_install(struct loonggpu_dc_hw *hw, irq_handler_t handler, void *data)
+{
+	/* PCI can assign the sibling's dedicated INTx after DC discovery. */
+	if (hw->pdev && hw->pdev->irq > 0)
+		hw->irq = hw->pdev->irq;
+	hw->irq_vectors = hw->irq > 0;
+	if (!hw->irq_vectors)
+		return -ENODEV;
+	return request_irq(hw->irq, handler, 0, "loonggpu-dc", data);
+}
+
+static void lg200_irq_remove(struct loonggpu_dc_hw *hw, void *data)
+{
+	free_irq(hw->irq, data);
+}
+
+static u32 lg200_vblank_counter(struct loonggpu_dc_hw *hw, u32 link)
+{
+	u32 dc = loonggpu_dc_crtc_index(hw->link_type, link);
+
+	if (!hw->mmio || !hw->regs)
+		return 0;
+	return loonggpu_dc_read32(hw, hw->regs->crtc[dc].vsync_counter);
+}
+
 const struct loonggpu_dc_backend_ops loonggpu_dc_lg200_ops = {
 	.name = "lg200",
+	.irq_quiesce = lg200_irq_quiesce,
+	.irq_install = lg200_irq_install,
+	.irq_remove = lg200_irq_remove,
+	.vblank_counter = lg200_vblank_counter,
+	.max_vblank_count = U32_MAX,
 	.init = lg200_dc_init,
 	.fini = lg200_dc_fini,
 	.mode_valid = lg200_dc_mode_valid,

@@ -11,6 +11,7 @@
 
 #include <linux/backlight.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/io.h>
@@ -51,6 +52,11 @@ enum loonggpu_dc_generation {
  */
 struct loonggpu_dc_backend_ops {
 	const char *name;
+	void (*irq_quiesce)(struct loonggpu_dc_hw *hw);
+	int (*irq_install)(struct loonggpu_dc_hw *hw, irq_handler_t handler, void *data);
+	void (*irq_remove)(struct loonggpu_dc_hw *hw, void *data);
+	u32 (*vblank_counter)(struct loonggpu_dc_hw *hw, u32 link);
+	u32 max_vblank_count;
 	int (*init)(struct loonggpu_dc_hw *hw);
 	void (*fini)(struct loonggpu_dc_hw *hw);
 	/* Source capabilities only: no register access or sink transactions. */

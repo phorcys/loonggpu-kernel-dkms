@@ -59,28 +59,10 @@ put:
 	return ret;
 }
 
-/* Mask device sources independently of Linux IRQ ownership. */
 void loonggpu_dc_irq_quiesce(struct loonggpu_dc_hw *hw)
 {
-	unsigned long flags;
-	u32 intr, enable;
-
-	if (!hw || !hw->regs || !hw->mmio)
-		return;
-
-	spin_lock_irqsave(&hw->irq_lock, flags);
-	intr = loonggpu_dc_read32(hw, hw->regs->global.intr);
-	enable = loonggpu_dc_read32(hw, hw->regs->global.intr_en);
-	/* AUX uses upper bits of 0xe0; only the four HPD enables belong here. */
-	loonggpu_dc_write32(hw, hw->regs->global.intr_en,
-			    enable & ~LOONGGPU_DC_IRQ1_MASK);
-	loonggpu_dc_write32(hw, hw->regs->global.intr, 0);
-	loonggpu_dc_write32(hw, hw->regs->global.intr_1, LOONGGPU_DC_IRQ1_MASK);
-	loonggpu_dc_write32(hw, hw->regs->global.intr,
-			    intr & LOONGGPU_DC_IRQ_STATUS_MASK);
-	/* Flush masking and acknowledgment before request_irq()/free_irq(). */
-	loonggpu_dc_read32(hw, hw->regs->global.intr);
-	spin_unlock_irqrestore(&hw->irq_lock, flags);
+	if (hw && hw->ops && hw->ops->irq_quiesce)
+		hw->ops->irq_quiesce(hw);
 }
 
 int loonggpu_dc_hw_init(struct loonggpu_device *adev)
@@ -96,6 +78,8 @@ int loonggpu_dc_hw_init(struct loonggpu_device *adev)
 	 * device link, takes its own DC enable reference, regions, BAR mapping
 	 * and KMS IRQ handler. dc_hw_fini releases only that consumer ownership.
 	 */
+	if (adev->family != LOONGGPU_FAMILY_LG200)
+		return -ENODEV;
 	dc_pdev = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
 	if (!dc_pdev)
 		return -ENODEV;
@@ -165,25 +149,10 @@ int loonggpu_dc_hw_init(struct loonggpu_device *adev)
 	hw->vram_base = adev->vram_base;
 	hw->vram_size = adev->vram_size;
 
-	/*
-	 * One selection point for the register layer: the GPU's device id
-	 * decides which display generation this card carries.  A device that is
-	 * not in the table gets no backend at all rather than the wrong one -
-	 * the entry points then refuse, and the GPU half stays usable.
-	 */
-	switch (pdev->device) {
-	case 0x7a35:	/* LG200 */
-		hw->generation = LOONGGPU_DC_LG200;
-		hw->ops = &loonggpu_dc_lg200_ops;
-		break;
-	default:
-		hw->generation = 0;
-		hw->ops = NULL;
-		dev_warn(&pdev->dev,
-			 "no display backend for device %04x:%04x\n",
-			 pdev->vendor, pdev->device);
-		break;
-	}
+	hw->generation = LOONGGPU_DC_LG200;
+	hw->ops = &loonggpu_dc_lg200_ops;
+	dev_info(&pdev->dev, "GPU rev %#x, sibling DC %s rev %#x, backend %s\n",
+		 pdev->revision, pci_name(dc_pdev), dc_pdev->revision, hw->ops->name);
 
 	/*
 	 * A generation whose register layer is not implemented is reported, not

@@ -44,7 +44,17 @@ static void loonggpu_atomic_commit_put(struct fixture_atomic_commit *state)
 }
 struct drm_crtc { unsigned int events; };
 struct pci_dev { int irq; };
+typedef irqreturn_t (*irq_handler_t)(int, void *);
+struct loonggpu_dc_hw;
+struct test_ops {
+	void (*irq_quiesce)(struct loonggpu_dc_hw *);
+	int (*irq_install)(struct loonggpu_dc_hw *, irq_handler_t, void *);
+	void (*irq_remove)(struct loonggpu_dc_hw *, void *);
+	bool vblank_counter;
+	u32 max_vblank_count;
+};
 struct loonggpu_dc_hw {
+	const struct test_ops *ops;
 	const struct loonggpu_dc_regs *regs;
 	void *mmio;
 	struct pci_dev *pdev;
@@ -294,7 +304,9 @@ int main(void)
 	};
 	struct pci_dev pci = { .irq = 17 };
 	struct drm_device drm = { 0 };
-	struct loonggpu_dc_hw hw = { .regs = &layout, .mmio = mmio, .pdev = &pci,
+	const struct test_ops ops = { lg200_irq_quiesce, lg200_irq_install,
+				      lg200_irq_remove, true, U32_MAX };
+	struct loonggpu_dc_hw hw = { .ops = &ops, .regs = &layout, .mmio = mmio, .pdev = &pci,
 		.irq_vectors = true, .link_type = { LOONGGPU_DC_LINK_EDP, LOONGGPU_DC_LINK_HDMI } };
 	struct loonggpu_display disp = { .drm = &drm, .count = 2,
 		.link = {{ .link = 0 }, { .link = 1 }} };
