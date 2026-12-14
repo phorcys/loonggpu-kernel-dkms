@@ -34,3 +34,11 @@ run("gart-lifetime-v2.c", extract_function((gpu / "loonggpu_ttm.c").read_text(),
     gart[gart.index("static int loonggpu_gart_pin"):],
     {"gart-type.inc": header[header.index("#define LOONGGPU_GART_INDEX_BITS"):
                              header.index("int loonggpu_gart_init")]})
+
+drv = (gpu / "loonggpu_drv.h").read_text()
+ih = (gpu / "loonggpu_ih.h").read_text()
+mmu = (gpu / "loonggpu_mmu.c").read_text()
+run("mmu-lifecycle-v2.c",
+    mmu[mmu.index("#define LOONGGPU_MMU_RETRY_BUDGET"):mmu.index("/* Shared host facts")],
+    {"fault-type.inc": ih[ih.index("struct loonggpu_iv {"):ih.index("/* Software storage")] +
+     drv[drv.index("struct loonggpu_mmu_fault_req {"):drv.index("/* Faults a single")]})

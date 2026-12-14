@@ -236,11 +236,6 @@ static void loonggpu_ih_dispatch(struct loonggpu_device *adev,
 	if (iv->src_id == LOONGGPU_SRCID_MMU_PAGE_FAULT ||
 	    iv->src_id == LOONGGPU_SRCID_MMU_PORT_FAULT) {
 		/*
-		 * A fault bans the VM the vector names: its page tables are
-		 * not trustworthy any more and the next bind/exec must fail
-		 * with -ENOENT instead of reusing them.
-		 */
-		/*
 		 * Fault words, in the layout the reference's KCD decodes
 		 * (lgkcd/lg2xx_event_interrupt.c:71-74, refactor mmu.c:1426-1435):
 		 *
@@ -268,7 +263,7 @@ static void loonggpu_ih_dispatch(struct loonggpu_device *adev,
 		 * failed.  The resume sleeps, so it runs in work context and
 		 * bans the VM itself if the port will not take it.
 		 */
-		loonggpu_mmu_fault_retry(adev, iv->vmid, domain, addr);
+		loonggpu_mmu_fault_retry(adev, iv, addr);
 		/* Firmware owns the VMIDs above the probed host allocation
 		 * limit. A fault there can have PASID zero. Quarantine the
 		 * shared native backend before the asynchronous recovery;

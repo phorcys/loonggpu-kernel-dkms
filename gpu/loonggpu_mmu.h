@@ -6,6 +6,7 @@
 #include <linux/bits.h>
 #include <generated/loonggpu_spec.h>
 
+struct loonggpu_iv;
 struct loonggpu_device;
 struct loonggpu_ring;
 enum loonggpu_cmd_timeout_phase;
@@ -72,11 +73,10 @@ void loonggpu_mmu_fault_resume(struct loonggpu_device *adev);
 /*
  * Ask the hardware to resume the engine that reported a fault.  Returns false
  * when the request cannot be queued (retry disabled, invalid VMID, full queue
- * or closed admission). Rejection is attributed to the current owner inside
- * the queue operation; callers must not look up and ban the VMID again.
+ * or closed admission). Callers must not look up and ban the VMID again.
  */
-bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev, u32 vmid,
-			      u32 port, u64 addr);
+bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev,
+			      const struct loonggpu_iv *iv, u64 addr);
 
 /* Program the page-directory bases and enable the MMU (bring-up, VMID 0). */
 int loonggpu_mmu_enable(struct loonggpu_device *adev);

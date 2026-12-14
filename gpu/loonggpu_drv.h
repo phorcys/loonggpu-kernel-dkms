@@ -62,6 +62,9 @@ struct loonggpu_mmu_fault_req {
 	/* Owned reference captured when the fault is admitted. */
 	struct loonggpu_vm *vm;
 	u32 vmid;
+	u32 pasid;
+	u32 src_id;
+	u32 dw3;
 	u64 residency_epoch;
 	u32 port;
 	u64 addr;

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define atomic64_t unsigned long long
@@ -50,14 +51,11 @@ struct loonggpu_vm {
 	pthread_rwlock_t lock;
 	pthread_mutex_t pt_lock;
 	bool banned;
+	u32 pasid;
+	u64 residency_epoch;
 	unsigned int fault_retries;
 };
-struct loonggpu_mmu_fault_req {
-	struct loonggpu_vm *vm;
-	u32 vmid, port;
-	u64 addr;
-	unsigned char attempts;
-};
+#include "fault-type.inc"
 struct loonggpu_device {
 	struct delayed_work mmu_retry_work;
 	spinlock_t mmu_fault_lock, vmid_lock;
@@ -180,7 +178,8 @@ static int loonggpu_mmu_flush_vmid(struct loonggpu_device *adev, u32 id)
 	flushes++;
 	return flush_error;
 }
-static bool loonggpu_mmu_fault_retry(struct loonggpu_device *, u32, u32, u64);
+bool loonggpu_mmu_fault_retry(struct loonggpu_device *, const struct loonggpu_iv *, u64);
+static bool queue_fault(struct loonggpu_device *adev, u32 vmid, u32 port, u64 addr);
 static int loonggpu_mmu_exec(struct loonggpu_device *adev, u32 sop, u32 cfg,
 			     u32 arg0, u32 arg1)
 {
@@ -192,7 +191,7 @@ static int loonggpu_mmu_exec(struct loonggpu_device *adev, u32 sop, u32 cfg,
 		assert(!sem_wait(&release_command));
 	}
 	if (refill)
-		assert(loonggpu_mmu_fault_retry(adev, 1, 2, 0x4000));
+		assert(queue_fault(adev, 1, 2, 0x4000));
 	return command_error;
 }
 void loonggpu_mmu_fault_quiesce(struct loonggpu_device *adev);
@@ -203,7 +202,9 @@ static bool queue_fault(struct loonggpu_device *adev, u32 vmid, u32 port, u64 ad
 	bool queued;
 
 	irq_context = true;
-	queued = loonggpu_mmu_fault_retry(adev, vmid, port, addr);
+	struct loonggpu_iv iv = { .src_id = 0x20, .vmid = vmid,
+				  .src_data = { addr, port << 28 } };
+	queued = loonggpu_mmu_fault_retry(adev, &iv, addr);
 	irq_context = false;
 	return queued;
 }
@@ -253,6 +254,30 @@ static void owner_tests(void)
 	fresh_vm();
 	loonggpu_mmu_fault_resume(&dev);
 	before = commands;
+	struct loonggpu_iv old = { .vmid = 1, .pasid = 32768, .src_id = 0x20,
+				   .src_data = { 0x4000, 0x21310000 } };
+	vm.pasid = 32769;
+	assert(!loonggpu_mmu_fault_retry(&dev, &old, 0x4000));
+	loonggpu_mmu_fault_retry_enable = false;
+	assert(!loonggpu_mmu_fault_retry(&dev, &old, 0x4000));
+	assert(!vm.banned && !pending && vm.gpuvm.refs == 1);
+	loonggpu_mmu_fault_retry_enable = true;
+	vm.pasid = old.pasid;
+	assert(loonggpu_mmu_fault_retry(&dev, &old, 0x4000));
+	assert(dev.mmu_fault_q[dev.mmu_fault_head].dw3 == 0x21310000);
+	vm.residency_epoch++;
+	run_work(NULL);
+	assert(commands == before && !vm.banned && vm.gpuvm.refs == 1);
+	assert(!pthread_rwlock_wrlock(&vm.lock));
+	assert(queue_fault(&dev, 1, 2, 0x4000));
+	for (unsigned int i = 1; i < LOONGGPU_MMU_LOCK_RETRY_MAX; i++) {
+		run_work(NULL);
+		assert(pending && dev.mmu_fault_q[dev.mmu_fault_head].attempts == i);
+	}
+	run_work(NULL);
+	assert(!pending && !vm.banned && vm.gpuvm.refs == 1 && !vm.fault_retries);
+	assert(!pthread_rwlock_unlock(&vm.lock));
+	puts("PASS: PASID and epoch changes rejected, one lock attempt per round");
 	assert(queue_fault(&dev, 1, 2, 0x4000) && vm.gpuvm.refs == 2);
 	dev.vmid_vm[1] = &replacement;
 	run_work(NULL);
@@ -359,6 +384,7 @@ int main(void)
 	assert(dev.mmu_retry_quiescing);
 	loonggpu_mmu_fault_resume(&dev);
 	assert(dev.mmu_retry_quiescing && !queue_fault(&dev, 1, 2, 0x4000));
+	assert(!vm.banned);
 	dev.hw_up = true;
 	fresh_vm();
 	loonggpu_mmu_fault_resume(&dev);
@@ -369,7 +395,7 @@ int main(void)
 	loonggpu_mmu_fault_quiesce(&dev);
 	assert(!sem_wait(&cancel_event));
 	assert(!pending && !dev.mmu_fault_head && !dev.mmu_fault_tail);
-	assert(dev.mmu_retry_failed == LOONGGPU_MMU_FAULT_QUEUE - 1);
+	assert(!vm.banned && dev.mmu_retry_failed == LOONGGPU_MMU_FAULT_QUEUE + 1);
 	loonggpu_mmu_fault_quiesce(&dev);
 	assert(!sem_wait(&cancel_event) && cancelled == 2);
 	puts("PASS: startup closed; full queue rejects; quiesce discards old requests");
@@ -413,12 +439,15 @@ int main(void)
 	loonggpu_mmu_fault_resume(&dev);
 	assert(queue_fault(&dev, 1, 2, 0x4000));
 	refill = true;
-	run_work(NULL);
+	for (unsigned int i = 0; i < LOONGGPU_MMU_RETRY_BUDGET; i++) {
+		run_work(NULL);
+		assert(commands == i + 2 && pending);
+	}
 	refill = false;
-	assert(commands == 1 + LOONGGPU_MMU_FAULT_QUEUE && pending);
+	assert(commands == 1 + LOONGGPU_MMU_RETRY_BUDGET && pending);
 	assert(dev.mmu_fault_head != dev.mmu_fault_tail);
 	run_work(NULL);
-	assert(commands == 1 + LOONGGPU_MMU_FAULT_QUEUE && vm.banned);
+	assert(commands == 1 + LOONGGPU_MMU_RETRY_BUDGET && vm.banned);
 	assert(dev.mmu_fault_head == dev.mmu_fault_tail && !pending);
 	loonggpu_mmu_fault_fini(&dev);
 	assert(!sem_wait(&cancel_event));

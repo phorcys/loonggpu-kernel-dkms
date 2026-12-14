@@ -143,9 +143,9 @@ static void atomic64_cmpxchg(u64 *p, u64 old, u64 new)
 		*p = new;
 }
 static unsigned int fault_reports;
-static void loonggpu_mmu_fault_retry(struct loonggpu_device *dev, u32 vmid, u32 port, u64 addr)
+static void loonggpu_mmu_fault_retry(struct loonggpu_device *dev, const struct loonggpu_iv *iv, u64 addr)
 {
-	(void)dev; (void)vmid; (void)port; (void)addr;
+	(void)dev; (void)iv; (void)addr;
 	fault_reports++;
 }
 static void loonggpu_fence_process(struct loonggpu_ring *r) { (void)r; }

@@ -6,6 +6,7 @@
 
 #include "loonggpu_cmd.h"
 #include "loonggpu_drv.h"
+#include "loonggpu_ih.h"
 #include "loonggpu_mmu.h"
 #include "loonggpu_ring.h"
 #include "loonggpu_vm.h"
@@ -382,10 +383,18 @@ static void loonggpu_mmu_retry_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct loonggpu_device,
 			     mmu_retry_work);
 	unsigned long flags;
-	u32 drained;
+	u32 drained, count;
 	bool retry_later = false;
 
-	for (drained = 0; drained < LOONGGPU_MMU_FAULT_QUEUE; drained++) {
+	/* A request requeued on lock contention must not spend its next
+	 * attempt in the same worker invocation. Only this worker dequeues.
+	 */
+	spin_lock_irqsave(&adev->mmu_fault_lock, flags);
+	count = (adev->mmu_fault_tail + LOONGGPU_MMU_FAULT_QUEUE -
+		 adev->mmu_fault_head) % LOONGGPU_MMU_FAULT_QUEUE;
+	spin_unlock_irqrestore(&adev->mmu_fault_lock, flags);
+
+	for (drained = 0; drained < count; drained++) {
 		struct loonggpu_mmu_fault_req req;
 		struct loonggpu_vm *vm;
 		bool have = false, owner;
@@ -447,7 +456,8 @@ static void loonggpu_mmu_retry_work(struct work_struct *work)
 		 */
 		spin_lock_irqsave(&adev->vmid_lock, flags);
 		owner = adev->vmid_vm[req.vmid] == vm &&
-			vm->residency_epoch == req.residency_epoch;
+			vm->residency_epoch == req.residency_epoch &&
+			(!req.pasid || req.pasid == READ_ONCE(vm->pasid));
 		spin_unlock_irqrestore(&adev->vmid_lock, flags);
 		if (!owner || READ_ONCE(vm->banned))
 			goto out_pt;
@@ -585,9 +595,10 @@ void loonggpu_mmu_fault_resume(struct loonggpu_device *adev)
 	spin_unlock_irqrestore(&adev->mmu_fault_lock, flags);
 }
 
-bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev, u32 vmid, u32 port,
-			      u64 addr)
+bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev,
+			      const struct loonggpu_iv *iv, u64 addr)
 {
+	u32 vmid = iv->vmid;
 	struct loonggpu_mmu_fault_req *req;
 	struct loonggpu_vm *vm;
 	unsigned long flags;
@@ -603,11 +614,15 @@ bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev, u32 vmid, u32 port,
 	vm = adev->vmid_vm[vmid];
 	if (!vm || READ_ONCE(vm->banned))
 		goto out_owner;
-	if (!READ_ONCE(loonggpu_mmu_fault_retry_enable) ||
-	    adev->mmu_retry_quiescing || !READ_ONCE(adev->hw_up) ||
-	    (adev->mmu_fault_tail + 1) % LOONGGPU_MMU_FAULT_QUEUE ==
-	    adev->mmu_fault_head) {
-		/* Attribute rejection now, not to a later owner of the same ID. */
+	/* A delayed IV may have arrived after the slot changed hands.
+	 * Graphics-only contexts can report PASID zero. A nonzero tag
+	 * must agree before we can attribute even a policy rejection.
+	 */
+	if (iv->pasid && iv->pasid != READ_ONCE(vm->pasid))
+		goto out_owner;
+	if (adev->mmu_retry_quiescing || !READ_ONCE(adev->hw_up))
+		goto out_owner;
+	if (!READ_ONCE(loonggpu_mmu_fault_retry_enable)) {
 #ifdef __KERNEL__
 		loonggpu_vm_ban_reason(vm, LOONGGPU_VM_DEAD_FAULT, -EFAULT);
 #else
@@ -615,18 +630,27 @@ bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev, u32 vmid, u32 port,
 #endif
 		goto out_owner;
 	}
+	/* Backpressure alone cannot establish that this VM is faulty. */
+	if ((adev->mmu_fault_tail + 1) % LOONGGPU_MMU_FAULT_QUEUE ==
+	    adev->mmu_fault_head)
+		goto out_owner;
 	/* Only an accepted request takes a reference; release in process context. */
 	drm_gpuvm_get(&vm->gpuvm);
 	req = &adev->mmu_fault_q[adev->mmu_fault_tail];
 	req->vm = vm;
 	req->vmid = vmid;
 	req->residency_epoch = vm->residency_epoch;
-	req->port = port;
+	req->pasid = iv->pasid;
+	req->src_id = iv->src_id;
+	req->dw3 = iv->src_data[1];
+	req->port = req->dw3 >> 28;
 	req->addr = addr;
 	req->attempts = 0;
 	adev->mmu_fault_tail = (adev->mmu_fault_tail + 1) % LOONGGPU_MMU_FAULT_QUEUE;
 	queued = true;
 out_owner:
+	if (!queued)
+		atomic64_inc(&adev->mmu_retry_failed);
 	spin_unlock(&adev->vmid_lock);
 	/* Pair with quiesce: no producer can schedule after its cancel. */
 	if (queued)
