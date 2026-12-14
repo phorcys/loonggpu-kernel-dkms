@@ -23,6 +23,8 @@
 #include "loonggpu_ttm.h"
 #include "loonggpu_vm.h"
 
+static_assert(LOONGGPU_FAMILY_LG200 == DRM_LOONGGPU_FAMILY_LG200);
+
 static DEFINE_MUTEX(loonggpu_retained_lock);
 static LIST_HEAD(loonggpu_retained_devices);
 
