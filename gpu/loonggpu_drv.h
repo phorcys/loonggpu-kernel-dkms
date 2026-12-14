@@ -32,6 +32,7 @@
 #define LOONGGPU_FAMILY_LG200	1
 #define LOONGGPU_FAMILY_LG210	2
 
+struct loonggpu_device;
 struct loonggpu_vm;
 struct loonggpu_display;
 struct loonggpu_dc_hw;
@@ -99,6 +100,9 @@ struct loonggpu_chip_info {
 	u32 ih_size_field;
 	const char *firmware;
 	const struct loonggpu_dc_backend_ops *dc;
+	const struct loonggpu_ring_desc *rings;
+	int (*soft_reset)(struct loonggpu_device *adev);
+	bool mq_software_doorbell;
 };
 
 struct loonggpu_device {

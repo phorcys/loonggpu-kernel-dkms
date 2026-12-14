@@ -43,7 +43,7 @@ MODULE_PARM_DESC(skip_ih,
  */
 bool loonggpu_native_compute_configured(const struct loonggpu_device *adev)
 {
-	return adev->family == LOONGGPU_FAMILY_LG200 && loonggpu_enable_cpipe &&
+	return adev->chip->mq_software_doorbell && loonggpu_enable_cpipe &&
 	       !loonggpu_skip_ih && loonggpu_vm_gtt_end() == LOONGGPU_GART_WINDOW;
 }
 
@@ -88,7 +88,7 @@ int loonggpu_hw_init(struct loonggpu_device *adev)
 	loonggpu_vm_invalidate_hw(adev);
 
 	if (loonggpu_reset_on_load) {
-		ret = loonggpu_hw_gpipe_reset(adev);
+		ret = adev->chip->soft_reset(adev);
 		if (ret)
 			return ret;
 	}
@@ -289,7 +289,7 @@ int loonggpu_hw_reset(struct loonggpu_device *adev)
 	 * The soft reset is the part that clears a halted front-end; the
 	 * microcode reload below only restarts the CP.
 	 */
-	ret = loonggpu_hw_gpipe_reset(adev);
+	ret = adev->chip->soft_reset(adev);
 	if (ret)
 		return ret;
 

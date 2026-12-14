@@ -19,7 +19,8 @@ struct mutex { pthread_mutex_t m; };
 #define mutex_lock(l) pthread_mutex_lock(&(l)->m)
 #define mutex_unlock(l) pthread_mutex_unlock(&(l)->m)
 #define mutex_destroy(l) pthread_mutex_destroy(&(l)->m)
-struct loonggpu_device { unsigned int family; };
+struct chip { bool mq_software_doorbell; };
+struct loonggpu_device { const struct chip *chip; };
 static bool loonggpu_enable_cpipe, loonggpu_skip_ih, private_vm;
 static unsigned int loonggpu_vm_gtt_end(void)
 {
@@ -37,7 +38,8 @@ static int find_first_zero_bit(unsigned int *bits, unsigned int n)
 int main(void)
 {
 	for (unsigned int config = 0; config < 32; config++) {
-		struct loonggpu_device dev = { config & 1 ? LOONGGPU_FAMILY_LG200 : 2 };
+		const struct chip chip = { .mq_software_doorbell = config & 1 };
+		struct loonggpu_device dev = { .chip = &chip };
 		struct loonggpu_vmid_mgr mgr = { .rotate = !!(config & 16) };
 		unsigned int limit = (config & 15) == 11 ? 4 : 8;
 

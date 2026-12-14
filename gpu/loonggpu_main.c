@@ -213,6 +213,9 @@ static const struct loonggpu_chip_info lg200 = {
 	.ih_size_field = 0xbu << 4, /* 2048 16-byte IVs */
 	.firmware = LOONGGPU_LG200_FW,
 	.dc = &loonggpu_dc_lg200_ops,
+	.rings = lg200_rings,
+	.soft_reset = loonggpu_hw_gpipe_reset,
+	.mq_software_doorbell = true,
 };
 
 static int loonggpu_check_hwinf(u32 hwinf)

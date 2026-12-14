@@ -1664,7 +1664,7 @@ int loonggpu_sched_init(struct loonggpu_device *adev)
 		args.credit_limit = i == LOONGGPU_RING_CPIPE ? 1 : 4;
 		/* The MQ worker starts its hardware deadline at the producer
 		 * store, after the final GPUVM recheck in dispatch_work. */
-		args.timeout = i == LOONGGPU_RING_CPIPE ? MAX_SCHEDULE_TIMEOUT :
+		args.timeout = adev->chip->rings[i].mq_timeout ? MAX_SCHEDULE_TIMEOUT :
 			msecs_to_jiffies(loonggpu_job_timeout_ms);
 		args.name = names[i];
 		ret = drm_sched_init(&adev->sched[i], &args);

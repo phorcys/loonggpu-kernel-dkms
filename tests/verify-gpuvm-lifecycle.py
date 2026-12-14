@@ -64,3 +64,13 @@ run("vmid-allocation-v2.c",
     idh[idh.index("struct loonggpu_vmid_mgr {"):idh.index("void loonggpu_vmid_mgr_init")] +
     ids[ids.index("void loonggpu_vmid_mgr_init"):] + "\n" +
     extract_function(hw, "loonggpu_native_compute_configured"), {})
+
+ring_h = (gpu / "loonggpu_ring.h").read_text()
+ring_c = (gpu / "loonggpu_ring.c").read_text()
+run("ring-profile-v2.c",
+    ring_c[ring_c.index("const struct loonggpu_ring_desc lg200_rings"):
+           ring_c.index("const char *loonggpu_ring_name")] +
+    extract_function(ring_c, "loonggpu_ring_vm_bind_type") + "\n" +
+    extract_function(ring_c, "loonggpu_ring_pad"),
+    {"profile.inc": ring_h[ring_h.index("enum loonggpu_ring_type {"):
+                           ring_h.index("extern const struct loonggpu_ring_desc")]})

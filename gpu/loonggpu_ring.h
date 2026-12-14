@@ -42,6 +42,19 @@ enum loonggpu_ring_type {
 	LOONGGPU_RING_COUNT,
 };
 
+/* Firmware command-port and frame contracts, indexed by kernel ring ID.
+ * vm_bind_type is the SCMD32 namespace. CPIPE maps through HIQ instead.
+ */
+struct loonggpu_ring_desc {
+	const char *name;
+	u32 wptr, rptr, mop;
+	int vm_bind_type;
+	u32 align_dw;
+	bool mq_timeout;
+};
+
+extern const struct loonggpu_ring_desc lg200_rings[LOONGGPU_RING_COUNT];
+
 /*
  * One submitted job's completion fallback.
  *

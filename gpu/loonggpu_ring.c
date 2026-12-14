@@ -125,22 +125,24 @@ MODULE_PARM_DESC(ring_test_map_process,
 #define LOONGGPU_MOP_SYNC		5
 #define LOONGGPU_SOP_SYNC_CSYNC	3
 
-/* LG200 ICMD queue ports; MMIO offsets are in bytes. */
-struct loonggpu_ring_desc {
-	const char *name;
-	u32 wptr, rptr, mop;
+/* LG200 ICMD queue ports are byte offsets. The scheduler delegates
+ * CPIPE timeouts to the MQ worker after its producer store.
+ */
+const struct loonggpu_ring_desc lg200_rings[LOONGGPU_RING_COUNT] = {
+	[LOONGGPU_RING_GPIPE] = { "gpipe", 0x18, 0x1c, 1, 0, 16 },
+	[LOONGGPU_RING_CPIPE] = { "cpipe", 0x38, 0x3c, 3, -EOPNOTSUPP, 16, true },
+	[LOONGGPU_RING_BPIPE] = { "bpipe", 0x30, 0x34, 2, 1, 16 },
+	[LOONGGPU_RING_XDMA] = { "xdma", 0x20, 0x24, 4, 4, 16 },
 };
 
-static const struct loonggpu_ring_desc loonggpu_ring_descs[] = {
-	[LOONGGPU_RING_GPIPE] = { "gpipe", 0x18, 0x1c, 1 },
-	[LOONGGPU_RING_CPIPE] = { "cpipe", 0x38, 0x3c, 3 },
-	[LOONGGPU_RING_BPIPE] = { "bpipe", 0x30, 0x34, 2 },
-	[LOONGGPU_RING_XDMA] = { "xdma", 0x20, 0x24, 4 },
-};
+static const struct loonggpu_ring_desc *loonggpu_ring_desc(const struct loonggpu_ring *ring)
+{
+	return &ring->adev->chip->rings[ring->type];
+}
 
 const char *loonggpu_ring_name(const struct loonggpu_ring *ring)
 {
-	return loonggpu_ring_descs[ring->type].name;
+	return loonggpu_ring_desc(ring)->name;
 }
 
 /*
@@ -155,27 +157,27 @@ MODULE_PARM_DESC(ring_gtt_pad_kb, "occupy this many KiB of GTT before the ring")
 
 static u32 loonggpu_ring_wptr_reg(const struct loonggpu_ring *ring)
 {
-	return loonggpu_ring_descs[ring->type].wptr;
+	return loonggpu_ring_desc(ring)->wptr;
 }
 
 static u32 loonggpu_ring_rptr_reg(const struct loonggpu_ring *ring)
 {
-	return loonggpu_ring_descs[ring->type].rptr;
+	return loonggpu_ring_desc(ring)->rptr;
 }
 
 static u32 loonggpu_ring_bind_cmd(const struct loonggpu_ring *ring)
 {
-	return LOONGGPU_ICMD32(loonggpu_ring_descs[ring->type].mop, 1);
+	return LOONGGPU_ICMD32(loonggpu_ring_desc(ring)->mop, 1);
 }
 
 static u32 loonggpu_ring_unbind_cmd(const struct loonggpu_ring *ring)
 {
-	return LOONGGPU_ICMD32(loonggpu_ring_descs[ring->type].mop, 3);
+	return LOONGGPU_ICMD32(loonggpu_ring_desc(ring)->mop, 3);
 }
 
 static u32 loonggpu_ring_size_cmd(const struct loonggpu_ring *ring)
 {
-	return LOONGGPU_ICMD32(loonggpu_ring_descs[ring->type].mop, 2);
+	return LOONGGPU_ICMD32(loonggpu_ring_desc(ring)->mop, 2);
 }
 
 /*
@@ -185,16 +187,7 @@ static u32 loonggpu_ring_size_cmd(const struct loonggpu_ring *ring)
  */
 static int loonggpu_ring_vm_bind_type(const struct loonggpu_ring *ring)
 {
-	switch (ring->type) {
-	case LOONGGPU_RING_GPIPE:
-		return 0;
-	case LOONGGPU_RING_BPIPE:
-		return 1;
-	case LOONGGPU_RING_XDMA:
-		return 4;
-	default:
-		return -EOPNOTSUPP;
-	}
+	return loonggpu_ring_desc(ring)->vm_bind_type;
 }
 
 static void loonggpu_ring_fence_work(struct work_struct *work);
@@ -205,7 +198,10 @@ int loonggpu_ring_init(struct loonggpu_device *adev, struct loonggpu_ring *ring,
 	struct loonggpu_bo *bo;
 	int ret;
 
-	if ((unsigned int)type >= ARRAY_SIZE(loonggpu_ring_descs))
+	if ((unsigned int)type >= LOONGGPU_RING_COUNT || !adev->chip->rings ||
+	    !adev->chip->rings[type].name ||
+	    !is_power_of_2(adev->chip->rings[type].align_dw) ||
+	    adev->chip->rings[type].align_dw > LOONGGPU_RING_MIN_DW)
 		return -EINVAL;
 
 	memset(ring, 0, sizeof(*ring));
@@ -1575,15 +1571,12 @@ int loonggpu_ring_disable(struct loonggpu_ring *ring)
 	return 0;
 }
 
-/*
- * Every pipe in this family fetches ring packets in 16-dword units (the
- * prototype sets .align_mask = 0xf for gpipe, cpipe, bpipe, dpipe and xdma and
- * pads every committed frame to it).  An unaligned frame end leaves the next
- * frame's packets straddling a fetch unit; publish wptr only after NOP-padding
- * the frame, exactly like the prototype's commit path.  Both the staging space
- * check below and kick's padding need the constant, so it lives here.
- */
-#define LOONGGPU_RING_ALIGN_DW	16
+/* Reservation, staging and publication must agree on NOP padding. */
+static u32 loonggpu_ring_pad(const struct loonggpu_ring *ring, u32 count)
+{
+	return -(ring->wptr + ring->frame_dw + count) &
+	       (loonggpu_ring_desc(ring)->align_dw - 1);
+}
 
 /*
  * How many frames bringup_debug prints in full.  A graphics submission publishes
@@ -1605,7 +1598,7 @@ int loonggpu_ring_check_space(struct loonggpu_ring *ring, u32 count)
 		return -ENODEV;
 	if (!count || !is_power_of_2(ring->size_dw))
 		return -EINVAL;
-	needed += -(ring->wptr + needed) & (LOONGGPU_RING_ALIGN_DW - 1);
+	needed += loonggpu_ring_pad(ring, count);
 	/* Reject an impossible frame before MMIO; never fill the whole ring. */
 	if (needed > ring->frame_size_dw || needed >= ring->size_dw)
 		return -EINVAL;
@@ -1636,10 +1629,7 @@ int loonggpu_ring_emit(struct loonggpu_ring *ring, const u32 *dw, u32 count)
 	 * never be published.  Reserving the padding up front makes both cases
 	 * impossible, at the cost of up to 15 dwords of headroom per frame.
 	 */
-	pad = (LOONGGPU_RING_ALIGN_DW -
-	       ((ring->wptr + ring->frame_dw + count) &
-		(LOONGGPU_RING_ALIGN_DW - 1))) &
-	      (LOONGGPU_RING_ALIGN_DW - 1);
+	pad = loonggpu_ring_pad(ring, count);
 	if (ring->frame_dw + count + pad > ring->frame_size_dw)
 		return -EINVAL;
 
@@ -1695,9 +1685,7 @@ void loonggpu_ring_kick(struct loonggpu_ring *ring)
 	if (!ring->frame_dw)
 		return;
 
-	pad = (LOONGGPU_RING_ALIGN_DW -
-	       ((ring->wptr + ring->frame_dw) & (LOONGGPU_RING_ALIGN_DW - 1))) &
-	      (LOONGGPU_RING_ALIGN_DW - 1);
+	pad = loonggpu_ring_pad(ring, 0);
 	if (WARN_ON_ONCE(ring->frame_dw + pad > ring->frame_size_dw)) {
 		/*
 		 * emit() reserves the padding, so this cannot happen; if it ever
