@@ -47,6 +47,20 @@ for name in ("loonggpu_record_restore_error", "loonggpu_link_vsync_status",
              "loonggpu_display_resume", "loonggpu_display_suspend_state_fini"):
     display_parts.append(extract_function(display, name))
 
+pll = lg200[lg200.index("static bool lg200_calc_phy_clk("):
+            lg200.index("/*\n * The PHY handshake")]
+hdmi_cr = [lg200[lg200.index("static enum drm_mode_status\nlg200_hdmi_clock_valid"):
+                  lg200.index("static enum drm_mode_status\nlg200_dc_mode_valid")]]
+for name in ("lg200_tx_clkdiv_field", "lg200_tx_rate_field", "lg200_hdmi_cr_program",
+             "lg200_hdmi_global_lock", "lg200_hdmi_global_unlock",
+             "lg200_hdmi_pll_program_locked"):
+    hdmi_cr.append(extract_function(lg200[lg200.index("static u32 lg200_tx_clkdiv_field"):], name))
+hdmi_enable = [line for line in lg200.splitlines() if line.startswith("#define LG200_CRTC_RESET")]
+hdmi_enable += [extract_function(lg200[lg200.index("static u32 lg200_tx_clkdiv_field"):], name)
+                for name in ("lg200_hdmi_global_lock", "lg200_hdmi_global_unlock")]
+hdmi_enable += [extract_function(lg200, name) for name in
+               ("lg200_crtc_reset", "lg200_dc_crtc_enable", "lg200_dc_link_enable")]
+
 pm = (gpu / "loonggpu_pm.c").read_text()
 exec_source = (gpu / "loonggpu_exec.c").read_text()
 prepare = [extract_function(exec_source, name) for name in
@@ -57,6 +71,9 @@ with tempfile.TemporaryDirectory(prefix="loonggpu-ih-") as directory:
     path = Path(directory)
     for fixture, include, functions in (("ih-lifecycle-v2.c", "production.inc", parts),
                                          ("dc-irq.c", "dc-irq.inc", display_parts),
+                                         ("dc-hdmi-pll.c", "hdmi-pll.inc", [pll]),
+                                         ("dc-hdmi-cr.c", "hdmi-cr.inc", hdmi_cr),
+                                         ("dc-hdmi-enable.c", "hdmi-enable.inc", hdmi_enable),
                                          ("pm-prepare.c", "pm-prepare.inc", prepare)):
         (path / include).write_text("\n".join(functions))
         binary = path / "test"

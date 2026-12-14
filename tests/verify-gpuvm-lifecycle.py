@@ -53,3 +53,14 @@ run("chip-v2.c", extract_function(main, "loonggpu_check_hwinf") + "\n" +
 vm = (gpu / "loonggpu_vm.c").read_text()
 run("tt-address-v2.c", dma + extract_function(vm[vm.index("#define LOONGGPU_VRAM_WINDOW"):],
                                       "loonggpu_vm_pte_address"), {})
+
+ids = (gpu / "loonggpu_ids.c").read_text()
+idh = (gpu / "loonggpu_ids.h").read_text()
+hw = (gpu / "loonggpu_hw.c").read_text()
+run("vmid-allocation-v2.c",
+    "\n".join(line for line in idh.splitlines() if line.startswith(
+        ("#define LOONGGPU_NUM_VMID", "#define LOONGGPU_KERNEL_VMID",
+         "#define LOONGGPU_LG200_FIRST_COMPUTE_VMID"))) + "\n" +
+    idh[idh.index("struct loonggpu_vmid_mgr {"):idh.index("void loonggpu_vmid_mgr_init")] +
+    ids[ids.index("void loonggpu_vmid_mgr_init"):] + "\n" +
+    extract_function(hw, "loonggpu_native_compute_configured"), {})
