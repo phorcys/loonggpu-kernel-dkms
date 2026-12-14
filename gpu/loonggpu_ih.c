@@ -253,15 +253,13 @@ static void loonggpu_ih_dispatch(struct loonggpu_device *adev,
 		u32 domain = dw3 >> 28;
 
 		dev_warn_ratelimited(adev->drm.dev,
-				     "MMU fault: src_id 0x%02x pasid %u vmid %u status 0x%03x retry domain %u addr 0x%llx\n",
+				     "MMU fault: src_id 0x%02x pasid %u vmid %u status 0x%03x retry domain %u addr 0x%llx kind %s dw3 %#x\n",
 				     iv->src_id, iv->pasid, iv->vmid, status,
-				     domain, (unsigned long long)addr);
-		/*
-		 * A reported fault is first offered a resume: with retry
-		 * reporting enabled the engine is waiting for one, and the
-		 * reference only calls a fault unresolvable after the retry
-		 * failed.  The resume sleeps, so it runs in work context and
-		 * bans the VM itself if the port will not take it.
+				     domain, (unsigned long long)addr,
+				     iv->src_id == LOONGGPU_SRCID_MMU_PAGE_FAULT ?
+				     "page" : "port", dw3);
+		/* Both sources currently use bounded host recovery. Whether
+		 * port faults can resume like page faults is UNRESOLVED.
 		 */
 		loonggpu_mmu_fault_retry(adev, iv, addr);
 		/* Firmware owns the VMIDs above the probed host allocation

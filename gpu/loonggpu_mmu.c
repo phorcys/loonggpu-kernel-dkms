@@ -84,27 +84,16 @@ int loonggpu_mmu_flush_vmid(struct loonggpu_device *adev, u32 vmid)
 #define LOONGGPU_SOP_MMU_UPG		4
 #define LOONGGPU_SOP_MMU_MMUEN		1
 
-/*
- * MMU fault handling, the same knob the vendor and the refactor expose.
- *
- * The reference default is retry enabled: MMUEN is programmed with MMU_ENABLE
- * alone, the MMU retries a failing access itself and the engine keeps running.
- * The other mode ORs LOONGGPU_MMU_EN_FAULT (0x7fff0000) in, which reports the
- * fault to the host and leaves the faulting engine waiting for a resume this
- * driver does not implement - the wait only ends in a timeout.  This driver
- * used to hardcode the second mode, i.e. the one shape the reference's comment
- * warns about, so every client fault became a silent engine stall instead of a
- * report.  Default to the reference's mode and keep the reporting mode as an
- * explicit bring-up parameter.
- *
- *   -1  auto (resolved to 0: retry enabled, no reports)
- *    0  retry enabled, no reports  (vendor default)
- *    1  retry disabled, faults reported to the host
+/* LG200 (PCI 0014:7a35), UEXP(3, 0), MMUEN 0x1 and 0x7fff0001:
+ * a 64-byte XDMA copy with a non-present 16 KiB leaf gave IH vector
+ * 0x20, status 0x121 (read or write). Writing a read-only leaf gave
+ * 0x321 in both configurations. The per-VMID meaning of bits 30:16
+ * is UNRESOLVED. Host retry admission is controlled by mmu_fault_retry.
  */
-int loonggpu_noretry = -1;
+static int loonggpu_noretry = -1;
 module_param_named(noretry, loonggpu_noretry, int, 0644);
 MODULE_PARM_DESC(noretry,
-		 "MMU fault handling: -1 auto = 0, 0 = retry in hardware (default), 1 = report and wait for a resume this driver has not implemented");
+		 "MMU initialization: -1/0 enable only, 1 also sets bits 30:16. Persistent faults may time out");
 
 /*
  * Invalidate one VMID from the ring.  FLUSH_CTRL takes the VMID in its domain
@@ -215,6 +204,11 @@ int loonggpu_mmu_program_vmid(struct loonggpu_device *adev, u32 vmid,
 
 #define LOONGGPU_MMU_ENABLE		BIT(0)
 
+static u32 loonggpu_mmuen_value(int noretry)
+{
+	return LOONGGPU_MMU_ENABLE | (noretry > 0 ? LOONGGPU_MMU_EN_FAULT : 0);
+}
+
 static int loonggpu_mmu_exec_phase(struct loonggpu_device *adev, u32 sop,
 				   u32 cfg, u32 arg0, u32 arg1,
 				   enum loonggpu_cmd_timeout_phase *phase)
@@ -230,6 +224,7 @@ static int loonggpu_mmu_exec_phase(struct loonggpu_device *adev, u32 sop,
 int loonggpu_mmu_enable(struct loonggpu_device *adev)
 {
 	struct loonggpu_gart *gart = &adev->gart;
+	int noretry = READ_ONCE(loonggpu_noretry);
 	int ret, i;
 
 	if (!gart->bo)
@@ -272,31 +267,12 @@ int loonggpu_mmu_enable(struct loonggpu_device *adev)
 			return ret;
 	}
 
-	/*
-	 * Retry on fault, report nothing: the prototype's default on this part
-	 * is "retry enabled, fault reporting off", because a driver without a
-	 * resume path loses the whole device once a fault vector arrives.  The
-	 * tri-state parameter is resolved here, once, the way the refactor does
-	 * it; the fault-report bits are the diagnostic mode only.
-	 */
-	if (loonggpu_noretry < 0)
-		loonggpu_noretry = 0;
-
-	{
-		u32 mmuen = LOONGGPU_MMU_ENABLE |
-			    (loonggpu_noretry ? LOONGGPU_MMU_EN_FAULT : 0);
-
-		dev_info(adev->drm.dev,
-			 "mmu: MMUEN 0x%08x (noretry %d, %s)\n", mmuen,
-			 loonggpu_noretry,
-			 loonggpu_noretry ? "faults reported, engine waits for a resume" :
-					    "hardware retries, no reports");
-
-		ret = loonggpu_mmu_exec(adev, LOONGGPU_SOP_MMU_MMUEN, 0,
-					mmuen, ~1);
-		if (ret)
-			return ret;
-	}
+	dev_info(adev->drm.dev, "mmu: MMUEN 0x%08x (noretry %d), UEXP (3, 0)\n",
+		 loonggpu_mmuen_value(noretry), noretry);
+	ret = loonggpu_mmu_exec(adev, LOONGGPU_SOP_MMU_MMUEN, 0,
+				loonggpu_mmuen_value(noretry), ~1);
+	if (ret)
+		return ret;
 
 	return loonggpu_mmu_flush_all(adev);
 }
@@ -316,14 +292,8 @@ int loonggpu_mmu_disable(struct loonggpu_device *adev)
 /*
  * Fault resume.
  *
- * With fault reporting enabled (noretry=1) the hardware leaves the faulting
- * engine waiting for the host to decide: SOP_MMU_RETRY, carrying the retry
- * domain and the vmid, resumes it and the access is retried against the page
- * table as it stands now.  The reference implements exactly this
- * (loonggpu-dkms-refactor/loonggpu/loonggpu_mmu.c:278-292) and only calls a
- * fault unresolvable after the retry has been given its chance.  Without it a
- * single client fault costs the VMID its address space and, for VMID 0, the
- * whole device.
+ * SOP_MMU_RETRY carries the retry domain and VMID. A command
+ * acknowledgement alone cannot establish forward progress.
  *
  * Four constraints shape the implementation, all of them from the reference
  * (review analysis/lg200-joint-refactor/reviews/v2-mmu-retry-review.md):

@@ -44,4 +44,7 @@ run("mmu-lifecycle-v2.c",
      drv[drv.index("struct loonggpu_mmu_fault_req {"):drv.index("/* Faults a single")]})
 
 main = (gpu / "loonggpu_main.c").read_text()
-run("chip-v2.c", extract_function(main, "loonggpu_check_hwinf"), {})
+run("chip-v2.c", extract_function(main, "loonggpu_check_hwinf") + "\n" +
+    "\n".join(line for line in mmu.splitlines() if line.startswith(
+        ("#define LOONGGPU_MMU_ENABLE", "#define LOONGGPU_MMU_EN_FAULT"))) + "\n" +
+    extract_function(mmu, "loonggpu_mmuen_value"), {})
