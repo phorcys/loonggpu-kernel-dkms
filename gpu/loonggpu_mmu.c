@@ -70,7 +70,7 @@ int loonggpu_mmu_flush_vmid(struct loonggpu_device *adev, u32 vmid)
 
 /* Single-level 512 MiB geometry for the kernel context (spec/hardware/lg200-mmu.yaml). */
 #define LOONGGPU_MMU_DIR_CTRL_512M_1LVL                                      \
-	((14 << 26 | 0 << 20) | (14 << 16 | 0 << 10) | (15 << 6 | 14 << 0))
+	((14 << 26 | 0 << 20) | (14 << 16 | 0 << 10) | (LOONGGPU_GART_INDEX_BITS << 6 | 14 << 0))
 /* Three-level 1 TiB geometry every client VMID uses. */
 #define LOONGGPU_MMU_DIR_CTRL_1T_3LVL                                        \
 	((4 << 26 | 36 << 20) | (11 << 16 | 25 << 10) | (11 << 6 | 14 << 0))

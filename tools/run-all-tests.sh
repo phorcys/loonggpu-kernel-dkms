@@ -145,6 +145,7 @@ if [ -n "$mesa_root" ]; then
 fi
 run_gate "fence lifetime" "$logdir/fence.log" python3 tests/verify-fence-lifetime.py || status_fence=$?
 fence_secs=$run_elapsed
+run_gate "GPUVM lifecycle" "$logdir/gpuvm.log" python3 tests/verify-gpuvm-lifecycle.py || failed=$((failed + 1))
 run_gate "VM destruction" "$logdir/destroy.log" python3 tests/verify-vm-destroy.py || status_destroy=$?
 destroy_secs=$run_elapsed
 run_gate "hardware stop lifecycle" "$logdir/stop.log" python3 tests/verify-ih-lifecycle.py || status_stop=$?

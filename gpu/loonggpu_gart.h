@@ -19,7 +19,11 @@ struct dma_fence;
 
 struct loonggpu_device;
 
-/* Size of the single-level window VMID 0 covers. */
+/* The walker sees 512 MiB. Keep the upper half invalid and unavailable
+ * to both TTM and legacy VM clients.
+ */
+#define LOONGGPU_GART_INDEX_BITS 15
+#define LOONGGPU_GART_HW_PTES (1ULL << LOONGGPU_GART_INDEX_BITS)
 #define LOONGGPU_GART_WINDOW	(256ULL * 1024 * 1024)
 
 #define LOONGGPU_GTT_START	(16ULL * 1024 * 1024)
@@ -29,7 +33,8 @@ struct loonggpu_gart {
 	/* Published only after full initialization; fini drains PTE accessors. */
 	struct loonggpu_bo __rcu *active_bo;
 	void *table;
-	u64 table_size;
+	u64 storage_bytes;
+	u64 usable_ptes;
 	u64 table_addr;
 	/* The safe page is programmed separately into the MMU safe address. */
 	struct loonggpu_bo *dummy;

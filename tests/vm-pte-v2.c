@@ -50,7 +50,7 @@ struct loonggpu_bo {
 struct loonggpu_gart {
 	bool ready;
 	struct loonggpu_bo *bo;
-	u64 table_size, words[8];
+	u64 usable_ptes, words[8];
 };
 struct loonggpu_device { struct loonggpu_gart gart; };
 struct loonggpu_vm_pt_plan { int unused; };
@@ -249,7 +249,7 @@ static int test_map(struct loonggpu_vm *vm, u64 va, struct loonggpu_bo *bo,
 int main(void)
 {
 	struct loonggpu_device adev = {.gart = {.ready = true, .bo = &leaf,
-						.table_size = 8 * LOONGGPU_PTE_SIZE}};
+						.usable_ptes = 8}};
 	struct loonggpu_vm vm = {.adev = &adev};
 	struct ttm_resource source = {.mem_type = TTM_PL_VRAM};
 	u64 dma[4] = {0x80000, 0x94000, 0xa8000, 0xbc000};
@@ -397,7 +397,7 @@ int main(void)
 	for (int fail = 0; fail < 3; fail++) {
 		adev.gart.ready = fail != 0;
 		adev.gart.bo = fail == 1 ? NULL : &leaf;
-		adev.gart.table_size = fail == 2 ? LOONGGPU_PTE_SIZE : 8 * LOONGGPU_PTE_SIZE;
+		adev.gart.usable_ptes = fail == 2 ? 1 : 8;
 		gart_writes = 0;
 		assert(loonggpu_vm_pte_prepare_locked(&vm, NULL, 0, &bo, 0,
 						     2 * PAGE_SIZE, &test_pin) == -EINVAL);
@@ -405,7 +405,7 @@ int main(void)
 	}
 	adev.gart.ready = true;
 	adev.gart.bo = &leaf;
-	adev.gart.table_size = 8 * LOONGGPU_PTE_SIZE;
+	adev.gart.usable_ptes = 8;
 	assert(loonggpu_vm_pte_prepare_locked(&vm, NULL, 0, &bo, 1, PAGE_SIZE, &test_pin) == -EINVAL);
 	assert(!bo.pins);
 

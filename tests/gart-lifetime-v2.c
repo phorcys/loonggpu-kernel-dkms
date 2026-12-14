@@ -16,7 +16,6 @@ typedef u64 dma_addr_t;
 #define __rcu
 #define LOONGGPU_PAGE_SHIFT 14
 #define LOONGGPU_PAGE_SIZE (1ULL << LOONGGPU_PAGE_SHIFT)
-#define LOONGGPU_GART_WINDOW (256ULL << 20)
 #define LOONGGPU_PTE_SIZE 8
 #define LOONGGPU_PTE_VALID 1
 #define LOONGGPU_PTE_WRITEABLE 8
@@ -30,7 +29,8 @@ typedef u64 dma_addr_t;
 #define wmb() atomic_thread_fence(memory_order_seq_cst)
 #define atomic64_set(p, v) atomic_store(p, v)
 #define atomic64_inc(p) atomic_fetch_add(p, 1)
-#define WARN_ON_ONCE(v) ((void)(v))
+static bool test_warn(bool v) { return v; }
+#define WARN_ON_ONCE(v) test_warn(v)
 struct mutex { bool initialized; };
 static void mutex_init(struct mutex *m) { m->initialized = true; }
 struct dma_fence { int refs; };
@@ -267,7 +267,16 @@ int main(void)
 	assert(!loonggpu_gart_bind(&adev, 0, 2, dma));
 	assert(loonggpu_gart_read_pte(&adev, 0) == 0x20009);
 	assert(loonggpu_gart_mapped(&adev, 0, 2));
+	assert(adev.gart.bo->size == 256 * 1024);
+	assert(adev.gart.usable_ptes == 16384);
+	u64 last = LOONGGPU_GART_WINDOW - LOONGGPU_PAGE_SIZE;
+	assert(!loonggpu_gart_bind(&adev, last, 1, dma));
+	assert(loonggpu_gart_read_pte(&adev, last) == 0x20009);
 	unsigned int old_writes = writes;
+	assert(loonggpu_gart_bind(&adev, last, 2, dma) == -EINVAL);
+	assert(!loonggpu_gart_mapped(&adev, last, 2));
+	loonggpu_gart_unbind(&adev, last, 2);
+	assert(!((u64 *)adev.gart.table)[adev.gart.usable_ptes]);
 
 	assert(loonggpu_gart_bind(&adev, 1, 1, dma) == -EINVAL);
 	assert(loonggpu_gart_bind(&adev, LOONGGPU_GART_WINDOW, 1, dma) == -EINVAL);

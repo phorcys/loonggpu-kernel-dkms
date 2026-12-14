@@ -58,7 +58,7 @@ struct loonggpu_bo {
 	void *kptr;
 	u64 entries[LOONGGPU_PTE_COUNT];
 };
-struct loonggpu_gart { struct loonggpu_bo *bo, *active_bo; u64 table_size; };
+struct loonggpu_gart { struct loonggpu_bo *bo, *active_bo; u64 usable_ptes; };
 struct loonggpu_device { struct loonggpu_gart gart; };
 struct drm_gpuva {
 	struct { u64 addr, range; } va;
@@ -183,7 +183,7 @@ static void reset(void)
 	memset(&leaf, 0, sizeof(leaf));
 	memset(&gart, 0, sizeof(gart));
 	dev.gart = (struct loonggpu_gart){
-		.bo = &gart, .active_bo = &gart, .table_size = sizeof(gart.entries),
+		.bo = &gart, .active_bo = &gart, .usable_ptes = sizeof(gart.entries) / LOONGGPU_PTE_SIZE,
 	};
 	vm = (struct loonggpu_vm){ .lock.held = true, .adev = &dev,
 		.mapping_seq = 5, .installed_seq = 5 };
@@ -452,7 +452,7 @@ int main(void)
 	loonggpu_vm_ib_fini(&snapshot);
 	mutex_lock(&vm.pt_lock);
 	assert(!loonggpu_vm_read_pte(&vm, LOONGGPU_VM_GART_SLICE));
-	dev.gart.table_size = 5 * LOONGGPU_PTE_SIZE;
+	dev.gart.usable_ptes = 5;
 	assert(!loonggpu_vm_read_pte(&vm, LOONGGPU_PAGE_SIZE));
 	mutex_unlock(&vm.pt_lock);
 	assert(!allocations && source.tbo.base.refs == 1);

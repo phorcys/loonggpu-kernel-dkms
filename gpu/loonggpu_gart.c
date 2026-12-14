@@ -24,10 +24,14 @@ static int loonggpu_gart_pin(struct loonggpu_bo *bo)
 	return 0;
 }
 
+static_assert(LOONGGPU_GART_HW_PTES * LOONGGPU_PAGE_SIZE == (512ULL << 20));
+static_assert(LOONGGPU_GART_HW_PTES * LOONGGPU_PTE_SIZE == (256ULL << 10));
+static_assert(LOONGGPU_GART_WINDOW == (1ULL << 14) * LOONGGPU_PAGE_SIZE);
+static_assert(LOONGGPU_GART_WINDOW <= LOONGGPU_GART_HW_PTES * LOONGGPU_PAGE_SIZE);
+
 int loonggpu_gart_init(struct loonggpu_device *adev)
 {
 	struct loonggpu_gart *gart = &adev->gart;
-	u64 ptes = LOONGGPU_GART_WINDOW >> LOONGGPU_PAGE_SHIFT;
 	int ret;
 
 	/*
@@ -49,15 +53,21 @@ int loonggpu_gart_init(struct loonggpu_device *adev)
 	atomic64_set(&gart->table_gen, 1);
 	gart->flushed_gen = 0;
 	gart->programmed_gen = 0;
-	gart->table_size = ptes * LOONGGPU_PTE_SIZE;
+	gart->storage_bytes = LOONGGPU_GART_HW_PTES * LOONGGPU_PTE_SIZE;
+	gart->usable_ptes = LOONGGPU_GART_WINDOW >> LOONGGPU_PAGE_SHIFT;
 
-	gart->bo = loonggpu_bo_create_topdown(adev, gart->table_size,
+	gart->bo = loonggpu_bo_create_topdown(adev, gart->storage_bytes,
 				      LOONGGPU_PAGE_SIZE,
 				      LOONGGPU_GEM_DOMAIN_VRAM);
 	if (IS_ERR(gart->bo)) {
 		ret = PTR_ERR(gart->bo);
 		gart->bo = NULL;
 		return ret;
+	}
+
+	if (WARN_ON_ONCE(gart->bo->size < gart->storage_bytes)) {
+		ret = -EINVAL;
+		goto err_bo;
 	}
 
 	ret = loonggpu_bo_kmap_noresv(gart->bo);
@@ -119,7 +129,7 @@ int loonggpu_gart_init(struct loonggpu_device *adev)
 	 * The safe page the MMU falls back to is the USAFE register, which
 	 * loonggpu_mmu_enable() already programs with gart->dummy_addr.
 	 */
-	memset(gart->table, 0, gart->table_size);
+	memset(gart->table, 0, gart->storage_bytes);
 
 	wmb();
 	/* Publish all table metadata and the initialized safe page together. */
@@ -191,7 +201,8 @@ void loonggpu_gart_fini(struct loonggpu_device *adev)
 	}
 	gart->dummy_addr = 0;
 	gart->table_addr = 0;
-	gart->table_size = 0;
+	gart->storage_bytes = 0;
+	gart->usable_ptes = 0;
 }
 
 /*
@@ -214,7 +225,7 @@ int loonggpu_gart_bind(struct loonggpu_device *adev, u64 offset,
 	rcu_read_lock();
 	bo = rcu_dereference(gart->active_bo);
 	if (!bo || offset & (LOONGGPU_PAGE_SIZE - 1) ||
-	    t + pages > gart->table_size / LOONGGPU_PTE_SIZE)
+	    t + pages > gart->usable_ptes)
 		goto out;
 
 	for (i = 0; i < pages; i++) {
@@ -246,7 +257,7 @@ u64 loonggpu_gart_read_pte(struct loonggpu_device *adev, u64 offset)
 
 	rcu_read_lock();
 	bo = rcu_dereference(gart->active_bo);
-	if (bo && index < gart->table_size / LOONGGPU_PTE_SIZE)
+	if (bo && index < gart->usable_ptes)
 		value = loonggpu_bo_read64(bo, index);
 	rcu_read_unlock();
 	return value;
@@ -264,7 +275,7 @@ bool loonggpu_gart_mapped(struct loonggpu_device *adev, u64 offset,
 	rcu_read_lock();
 	bo = rcu_dereference(gart->active_bo);
 	if (!bo || offset & (LOONGGPU_PAGE_SIZE - 1) ||
-	    t + pages > gart->table_size / LOONGGPU_PTE_SIZE)
+	    t + pages > gart->usable_ptes)
 		goto out;
 	for (i = 0; i < pages; i++)
 		if (!(loonggpu_bo_read64(bo, t + i) & LOONGGPU_PTE_VALID))
@@ -286,7 +297,7 @@ void loonggpu_gart_unbind(struct loonggpu_device *adev, u64 offset,
 	rcu_read_lock();
 	bo = rcu_dereference(gart->active_bo);
 	if (!bo || offset & (LOONGGPU_PAGE_SIZE - 1) ||
-	    t + pages > gart->table_size / LOONGGPU_PTE_SIZE)
+	    t + pages > gart->usable_ptes)
 		goto out;
 
 	/* Replace the entries with the safe page, as the prototype does. */

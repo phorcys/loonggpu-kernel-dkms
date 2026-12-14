@@ -1419,7 +1419,7 @@ static int loonggpu_vm_pte_prepare_locked(struct loonggpu_vm *vm,
 		struct loonggpu_gart *gart = &vm->adev->gart;
 		u64 start = (vm->gart_base + va) >> LOONGGPU_PAGE_SHIFT;
 		u64 count = range >> LOONGGPU_PAGE_SHIFT;
-		u64 capacity = gart->table_size / LOONGGPU_PTE_SIZE;
+		u64 capacity = gart->usable_ptes;
 
 		/* reset access excludes GART teardown/reconfiguration until apply. */
 		if (!gart->ready || !gart->bo || start > capacity ||
