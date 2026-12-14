@@ -61,13 +61,20 @@ struct loonggpu_ih {
 #define LOONGGPU_FAULT_HISTORY 32
 
 /* No borrowed VM or BO pointers survive the worker. */
+struct loonggpu_fault_fence {
+	u64 context, seqno;
+	int status;
+	u32 completed;
+	bool ring_timeline;
+};
+
 struct loonggpu_fault_record {
 	u64 seq, irq_ns, snapshot_ns, addr;
 	u64 owner_epoch, residency_epoch;
 	u64 pgd, pde[2], pte, pt_gen, invalidated_gen;
 	u64 va_start, va_size;
 	u64 consumed[LOONGGPU_RING_COUNT];
-	u64 last_use[LOONGGPU_RING_COUNT];
+	struct loonggpu_fault_fence last_use[LOONGGPU_RING_COUNT];
 	u32 dw[4], reset_gen, vm_id, owner_pasid, access;
 	const char *result; /* static string */
 	int error;

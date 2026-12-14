@@ -71,6 +71,23 @@ static void loonggpu_debugfs_exit(struct loonggpu_device *adev, int cookie)
 	drm_dev_exit(cookie);
 }
 
+/* A later writeback is an observation about the ring only. Its other
+ * users and maintenance commands can advance it after a retry or ban.
+ */
+static const char *loonggpu_fault_progress(const struct loonggpu_fault_fence *slot,
+					  u32 epoch, u32 observed_epoch, u32 completed)
+{
+	if (epoch != observed_epoch)
+		return "reset";
+	if (!slot->ring_timeline)
+		return "untracked";
+	if (slot->status)
+		return slot->status < 0 ? "failed-at-snapshot" : "done-at-snapshot";
+	if ((s32)(completed - slot->completed) <= 0)
+		return "no-advance";
+	return (s32)(completed - (u32)slot->seqno) >= 0 ? "wb-reached" : "wb-advanced";
+}
+
 /* Readers copy one slot under the producer lock. A concurrent wrap can
  * skip a record but must never mix data from two fault lifetimes.
  */
@@ -86,7 +103,7 @@ static int loonggpu_faults_show(struct seq_file *m, void *unused)
 	spin_lock_irqsave(&adev->mmu_fault_lock, flags);
 	end = adev->fault_seq;
 	spin_unlock_irqrestore(&adev->mmu_fault_lock, flags);
-	seq_puts(m, "per-ring consumed/last-use order: gfx compute bpipe xdma\n");
+	seq_puts(m, "per-ring fields: consumed context seqno status snapshot_wb current_wb progress\n");
 	for (seq = end - min_t(u64, end, LOONGGPU_FAULT_HISTORY) + 1; seq <= end; seq++) {
 		struct loonggpu_fault_record rec;
 		unsigned int i;
@@ -111,8 +128,24 @@ static int loonggpu_faults_show(struct seq_file *m, void *unused)
 				   rec.snapshot_ns, rec.va_start, rec.va_size, rec.access,
 				   rec.pgd, rec.pde[0], rec.pde[1], rec.pte,
 				   rec.pt_gen, rec.invalidated_gen);
-			for (i = 0; i < LOONGGPU_RING_COUNT; i++)
-				seq_printf(m, " %llu/%llu", rec.consumed[i], rec.last_use[i]);
+			const struct loonggpu_ring *rings[LOONGGPU_RING_COUNT] = {
+				[LOONGGPU_RING_GPIPE] = &adev->gpipe,
+				[LOONGGPU_RING_CPIPE] = &adev->cpipe,
+				[LOONGGPU_RING_BPIPE] = &adev->bpipe,
+				[LOONGGPU_RING_XDMA] = &adev->xdma,
+			};
+
+			for (i = 0; i < LOONGGPU_RING_COUNT; i++) {
+				const struct loonggpu_fault_fence *slot = &rec.last_use[i];
+				u32 wb = atomic_read(&rings[i]->fence_drv.last_seq);
+				u32 epoch = atomic_read(&adev->vmid_gen);
+
+				seq_printf(m, " %s=%llu/%llu/%llu/%d/%u/%u/%s",
+					   loonggpu_ring_name(rings[i]), rec.consumed[i],
+					   slot->context, slot->seqno, slot->status,
+					   slot->completed, wb,
+					   loonggpu_fault_progress(slot, rec.reset_gen, epoch, wb));
+			}
 		}
 		seq_putc(m, '\n');
 	}

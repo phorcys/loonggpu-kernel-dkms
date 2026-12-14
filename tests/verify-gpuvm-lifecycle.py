@@ -74,3 +74,9 @@ run("ring-profile-v2.c",
     extract_function(ring_c, "loonggpu_ring_pad"),
     {"profile.inc": ring_h[ring_h.index("enum loonggpu_ring_type {"):
                            ring_h.index("extern const struct loonggpu_ring_desc")]})
+
+debugfs = (gpu / "loonggpu_debugfs.c").read_text()
+run("fault-progress-v2.c",
+    drv[drv.index("struct loonggpu_fault_fence {"):drv.index("/* One reported MMU fault")] +
+    extract_function(mmu, "loonggpu_fault_snapshot_fences") + "\n" +
+    extract_function(debugfs, "loonggpu_fault_progress"), {})

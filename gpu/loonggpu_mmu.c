@@ -378,6 +378,37 @@ static void loonggpu_fault_finish(struct loonggpu_device *adev, u64 seq,
 }
 
 #ifdef __KERNEL__
+/* A VM slot can hold a software completion (including an MQ job).
+ * Never compare that sequence with the ring writeback namespace.
+ */
+static void loonggpu_fault_snapshot_fences(struct loonggpu_vm *vm,
+					    struct loonggpu_fault_record *rec)
+{
+	struct loonggpu_device *adev = vm->adev;
+	const struct loonggpu_ring *rings[LOONGGPU_RING_COUNT] = {
+		[LOONGGPU_RING_GPIPE] = &adev->gpipe,
+		[LOONGGPU_RING_CPIPE] = &adev->cpipe,
+		[LOONGGPU_RING_BPIPE] = &adev->bpipe,
+		[LOONGGPU_RING_XDMA] = &adev->xdma,
+	};
+	unsigned int i;
+
+	lockdep_assert_held(&vm->pt_lock);
+	for (i = 0; i < LOONGGPU_RING_COUNT; i++) {
+		const struct loonggpu_fence_driver *drv = &rings[i]->fence_drv;
+		struct loonggpu_fault_fence *slot = &rec->last_use[i];
+		struct dma_fence *use = vm->last_use[i];
+
+		slot->completed = atomic_read(&drv->last_seq);
+		if (!use)
+			continue;
+		slot->context = use->context;
+		slot->seqno = use->seqno;
+		slot->status = dma_fence_get_status(use);
+		slot->ring_timeline = slot->context && slot->context == READ_ONCE(drv->context);
+	}
+}
+
 /* Sample only the verified owner's installed tables under both VM locks.
  * Fault addresses are 48-bit fields, the LG200 VA is only 40 bits.
  */
@@ -386,7 +417,6 @@ static void loonggpu_fault_snapshot(struct loonggpu_vm *vm, u64 addr,
 {
 	struct drm_gpuva *va;
 	unsigned long flags;
-	unsigned int i;
 
 	lockdep_assert_held(&vm->lock);
 	lockdep_assert_held(&vm->pt_lock);
@@ -397,9 +427,7 @@ static void loonggpu_fault_snapshot(struct loonggpu_vm *vm, u64 addr,
 	spin_lock_irqsave(&vm->consumed_gen_lock, flags);
 	memcpy(rec->consumed, vm->consumed_gen, sizeof(rec->consumed));
 	spin_unlock_irqrestore(&vm->consumed_gen_lock, flags);
-	for (i = 0; i < LOONGGPU_RING_COUNT; i++)
-		if (vm->last_use[i])
-			rec->last_use[i] = vm->last_use[i]->seqno;
+	loonggpu_fault_snapshot_fences(vm, rec);
 	if (addr >= BIT_ULL(LOONGGPU_VA_BITS) || !vm->root_bo || vm->gart_identity)
 		return;
 	rec->pte = loonggpu_vm_snapshot_pt(vm, addr, rec->pde);
