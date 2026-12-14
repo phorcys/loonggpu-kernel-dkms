@@ -719,14 +719,16 @@ static void lg200_dp_restore_source(struct loonggpu_dc_hw *hw, int link)
 }
 
 /* After S3 the local AUX enables can read back correctly while every
- * monitor remains silent. Restore the known working source once, before
+ * monitor remains silent or the initial read times out. Restore the
+ * known working source once, before
  * any DPCD writes. Only an embedded panel has a fixed boot link.
  */
 static int lg200_dp_read_revision(struct loonggpu_dc_hw *hw, int link, u8 *rev)
 {
 	int ret = lg200_aux_xfer_locked(hw, link, true, DPCD_REV, 1, rev);
 
-	if (ret != -EIO || hw->link_type[link] != LOONGGPU_DC_LINK_EDP ||
+	if ((ret != -EIO && ret != -ETIMEDOUT) ||
+	    hw->link_type[link] != LOONGGPU_DC_LINK_EDP ||
 	    !hw->boot_link[link].valid)
 		return ret;
 

@@ -324,6 +324,14 @@ static void test_panel_wakeup(void)
 	aux_waits = 0;
 	aux_busy = 10;
 	assert(lg200_dp_read_revision(&hw, 1, &revision) == -EIO && !aux_waits);
+	aux_error = -ETIMEDOUT;
+	assert(lg200_dp_read_revision(&hw, 1, &revision) == -ETIMEDOUT && !aux_waits);
+	assert(lg200_dp_read_revision(&hw, 0, &revision) == -ETIMEDOUT && aux_waits == 1);
+	aux_waits = 0;
+	aux_busy = 1;
+	assert(!lg200_dp_read_revision(&hw, 0, &revision) && aux_waits == 1);
+	aux_waits = 0;
+	aux_busy = 10;
 	aux_error = -EPROTO;
 	assert(lg200_dp_read_revision(&hw, 0, &revision) == -EPROTO && !aux_waits);
 	aux_error = -EIO;

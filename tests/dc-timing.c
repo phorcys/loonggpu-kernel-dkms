@@ -341,6 +341,18 @@ int main(void)
 		       (shared_change == 2 ? 3 : 4));
 		assert(mmio[12] == pitch);
 	}
+	{
+		struct loonggpu_dc_flip_notify notify = { flip_arm, &arm_calls };
+
+		memset(mmio, 0, sizeof(mmio));
+		arm_calls = 0;
+		assert(lg200_dc_plane_update(&hw, 0, 0x40008cc000ull, 7680,
+					     DRM_FORMAT_XRGB8888, &notify) == -EAGAIN);
+		assert(!arm_calls && !mmio[8] && !mmio[10]);
+		assert(!lg200_dc_plane_update(&hw, 0, 0x40008cc000ull, 7680,
+					      DRM_FORMAT_XRGB8888, NULL));
+		assert(mmio[8] == 0x8cc000 && mmio[10] == 0x8cc000);
+	}
 	puts("Plane: live updates use inactive bank; shared-field changes stop scanout PASS");
 	return 0;
 }

@@ -64,6 +64,9 @@ hdmi_enable += [extract_function(lg200[lg200.index("static u32 lg200_tx_clkdiv_f
 hdmi_enable += [extract_function(lg200, name) for name in
                ("lg200_crtc_reset", "lg200_dc_crtc_enable", "lg200_dc_link_enable")]
 
+timing = [extract_function(lg200, name) for name in
+          ("lg200_pixelclk_select", "lg200_format_from_fourcc", "lg200_dc_crtc_mode_set",
+           "lg200_dc_flip_bank", "lg200_dc_plane_bank_active", "lg200_dc_plane_update")]
 pm = (gpu / "loonggpu_pm.c").read_text()
 exec_source = (gpu / "loonggpu_exec.c").read_text()
 prepare = [extract_function(exec_source, name) for name in
@@ -72,8 +75,12 @@ prepare.append(extract_function(pm, "loonggpu_pm_prepare"))
 
 with tempfile.TemporaryDirectory(prefix="loonggpu-ih-") as directory:
     path = Path(directory)
+    header = (gpu / "loonggpu_dc_hw.h").read_text()
+    start = header.index("struct loonggpu_dc_flip_notify {")
+    (path / "flip-notify.inc").write_text(header[start:header.index("};", start) + 2])
     for fixture, include, functions in (("ih-lifecycle-v2.c", "production.inc", parts),
                                          ("dc-irq.c", "dc-irq.inc", display_parts),
+                                         ("dc-timing.c", "timing.inc", timing),
                                          ("dc-scanout.c", "scanout.inc", [
                                              extract_function(lg200, "lg200_scanout_position"),
                                              extract_function(display, "loonggpu_crtc_get_scanout_position")]),

@@ -1405,6 +1405,14 @@ static int lg200_dc_plane_update(struct loonggpu_dc_hw *hw, u32 link,
 			notify);
 
 	/*
+	 * After a failed resume KMS can still describe an active CRTC.
+	 * A tracked flip on a stopped pipe cannot arm a latch. Return it to
+	 * the disarm path to release the old BO and request a full modeset.
+	 */
+	if (notify && !(cfg & LOONGGPU_CRTC_CFG_ENABLE))
+		return -EAGAIN;
+
+	/*
 	 * Modesets program both banks with the pipe stopped. The atomic check
 	 * requires a modeset for shared stride/format changes. The firmware may
 	 * still be scanning on first takeover, so also disable it here before
