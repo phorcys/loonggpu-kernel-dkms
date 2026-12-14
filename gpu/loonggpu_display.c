@@ -732,7 +732,7 @@ static void loonggpu_plane_atomic_update(struct drm_plane *plane,
 	drm_dbg_kms(plane->dev,
 		    "plane_update: crtc %u link %u dc %u fb %ux%u pitch %u addr 0x%llx\n",
 		    new_state->crtc->base.id, dl->link,
-		    loonggpu_dc_crtc_index(hw->link_type, dl->link),
+		    hw->ops->crtc_index(hw, dl->link),
 		    new_state->fb->width, new_state->fb->height,
 		    new_state->fb->pitches[0], (unsigned long long)address);
 
@@ -799,7 +799,7 @@ static void loonggpu_boot_pipe_save(struct loonggpu_dc_hw *hw,
 
 		if (hw->link_type[i] == LOONGGPU_DC_LINK_NONE)
 			continue;
-		regs = &hw->regs->crtc[loonggpu_dc_crtc_index(hw->link_type, i)];
+		regs = &hw->regs->crtc[hw->ops->crtc_index(hw, i)];
 		b->cfg = loonggpu_dc_read32(hw, regs->cfg);
 		b->panelcfg = loonggpu_dc_read32(hw, regs->panelcfg);
 		b->fbaddr0_lo = loonggpu_dc_read32(hw, regs->fbaddr0_lo);
@@ -1077,7 +1077,7 @@ static void loonggpu_plane_atomic_disable(struct drm_plane *plane,
 
 	drm_dbg_kms(plane->dev, "plane_disable: plane %u link %u dc %u armed %d\n",
 		    plane->base.id, dl->link,
-		    loonggpu_dc_crtc_index(hw->link_type, dl->link), dl->armed);
+		    hw->ops->crtc_index(hw, dl->link), dl->armed);
 
 	/*
 	 * Only stop a pipe this driver started.  The boot panel is scanning the
@@ -1518,7 +1518,7 @@ static void loonggpu_bridge_enable(struct drm_bridge *bridge,
 	if (hw->irq_installed &&
 	    (adev->display->hardware_vblank ||
 	     (loonggpu_dc_vsync_arm &
-	      BIT(loonggpu_dc_crtc_index(hw->link_type, dl->link)))))
+	      BIT(hw->ops->crtc_index(hw, dl->link)))))
 		loonggpu_link_set_vsync_irq(hw, dl->link, true);
 
 out_event:
@@ -1565,7 +1565,7 @@ static void loonggpu_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	drm_dbg_kms(crtc->dev, "crtc_disable: crtc %u link %u dc %u\n",
 		    crtc->base.id, dl->link,
-		    hw ? loonggpu_dc_crtc_index(hw->link_type, dl->link) : 0);
+		    hw ? hw->ops->crtc_index(hw, dl->link) : 0);
 
 	if (hw && hw->irq_installed)
 		loonggpu_link_set_vsync_irq(hw, dl->link, false);
@@ -2205,7 +2205,7 @@ static int loonggpu_display_atomic_check(struct drm_device *drm,
 	for (i = 0; i < disp->count; i++) {
 		struct loonggpu_display_link *dl = &disp->link[i];
 		struct drm_crtc_state *cs;
-		u32 dc = loonggpu_dc_crtc_index(adev->dc_hw->link_type, dl->link);
+		u32 dc = adev->dc_hw->ops->crtc_index(adev->dc_hw, dl->link);
 
 		cs = drm_atomic_get_crtc_state(state, &dl->crtc);
 		if (IS_ERR(cs))
@@ -2319,7 +2319,7 @@ static void loonggpu_display_irq_init(struct loonggpu_display *disp,
 		return;
 
 	if (!hw || !hw->ops || !hw->ops->irq_install ||
-	    !hw->ops->irq_remove || !hw->ops->irq_ack)
+	    !hw->ops->irq_remove || !hw->ops->irq_ack || !hw->ops->irq_sync)
 		return;
 	ret = hw->ops->irq_install(hw, loonggpu_dc_irq_handler, disp);
 	if (ret) {
@@ -2362,7 +2362,7 @@ int loonggpu_display_suspend(struct loonggpu_device *adev)
 
 	loonggpu_display_hpd_set(disp, hw, false);
 	if (hw && hw->irq_installed)
-		synchronize_irq(hw->irq);
+		hw->ops->irq_sync(hw);
 	cancel_work_sync(&disp->hpd_work);
 
 	ret = drm_mode_config_helper_suspend(&adev->drm);
@@ -2378,7 +2378,7 @@ int loonggpu_display_suspend(struct loonggpu_device *adev)
 	/* All CRTCs are off; no display IRQ may outlive the powered device. */
 	loonggpu_dc_irq_quiesce(hw);
 	if (hw && hw->irq_installed)
-		synchronize_irq(hw->irq);
+		hw->ops->irq_sync(hw);
 	return 0;
 }
 
@@ -2800,7 +2800,7 @@ void loonggpu_display_debugfs_state(struct loonggpu_device *adev,
 
 	for (i = 0; i < disp->count; i++) {
 		struct loonggpu_display_link *dl = &disp->link[i];
-		u32 dc = loonggpu_dc_crtc_index(hw->link_type, dl->link);
+		u32 dc = hw->ops->crtc_index(hw, dl->link);
 		const struct loonggpu_dc_crtc_regs *crtc = &hw->regs->crtc[dc];
 		/*
 		 * This generation has two cursor blocks (one per DC); a link index
@@ -2808,8 +2808,7 @@ void loonggpu_display_debugfs_state(struct loonggpu_device *adev,
 		 */
 		const struct loonggpu_dc_cursor_regs *cur =
 			dl->link < LOONGGPU_DC_MAX_LINKS ?
-				&hw->regs->cursor[loonggpu_dc_crtc_index(
-					hw->link_type, dl->link)] : NULL;
+				&hw->regs->cursor[dc] : NULL;
 		u32 cfg = loonggpu_dc_read32(hw, crtc->cfg);
 		u64 fbaddr0 = ((u64)loonggpu_dc_read32(hw, crtc->fbaddr0_hi)
 			      << 32) |

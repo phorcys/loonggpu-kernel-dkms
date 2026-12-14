@@ -41,6 +41,7 @@ static int lg210_dc_plane_update(struct loonggpu_dc_hw *hw, u32 link,
 
 const struct loonggpu_dc_backend_ops loonggpu_dc_lg210_ops = {
 	.name = "lg210",
+	.generation = LOONGGPU_DC_LG210,
 	.init = lg210_dc_init,
 	.fini = lg210_dc_fini,
 	.crtc_enable = lg210_dc_crtc_enable,

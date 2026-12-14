@@ -212,6 +212,7 @@ static const struct loonggpu_chip_info lg200 = {
 	.dma_bits = 40,
 	.ih_size_field = 0xbu << 4, /* 2048 16-byte IVs */
 	.firmware = LOONGGPU_LG200_FW,
+	.dc = &loonggpu_dc_lg200_ops,
 };
 
 static int loonggpu_check_hwinf(u32 hwinf)
@@ -245,7 +246,7 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 		return dev_err_probe(&pdev->dev, ret,
 				     "previous DMA backing retained; reboot required\n");
 
-	ret = loonggpu_dc_link_supplier(pdev);
+	ret = chip->dc && chip->dc->link_supplier ? chip->dc->link_supplier(pdev) : 0;
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "display controller supplier unavailable\n");
@@ -500,15 +501,17 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 	if (loonggpu_ib_test)
 		loonggpu_ring_test_ib_vmid(&adev->gpipe);
 
-	/* DC resource cleanup also covers partial backend initialization. */
+	ret = loonggpu_dc_hw_init(adev);
+	if (ret)
+		dev_dbg(&pdev->dev, "no display controller: %d\n", ret);
+
+	/* drmm unwinds in reverse order. Register cleanup after the backend
+	 * has allocated its managed state but before creating KMS objects.
+	 */
 	ret = drmm_add_action_or_reset(&adev->drm, loonggpu_dc_hw_fini_action,
 				       adev);
 	if (ret)
 		return ret;
-
-	ret = loonggpu_dc_hw_init(adev);
-	if (ret)
-		dev_dbg(&pdev->dev, "no display controller: %d\n", ret);
 
 	ret = loonggpu_probe_fail_inject(2);
 	if (ret)

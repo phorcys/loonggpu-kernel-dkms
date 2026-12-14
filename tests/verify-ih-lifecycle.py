@@ -33,6 +33,15 @@ display = (gpu / "loonggpu_display.c").read_text()
 dc_hw = (gpu / "loonggpu_dc_hw.c").read_text()
 lg200 = (gpu / "loonggpu_dc_lg200.c").read_text()
 dp = (gpu / "loonggpu_dc_dp.c").read_text()
+main = (gpu / "loonggpu_main.c").read_text()
+probe = extract_function(main, "loonggpu_pci_probe")
+assert (probe.index("loonggpu_dc_hw_init(adev)") <
+        probe.index("loonggpu_dc_hw_fini_action") <
+        probe.index("loonggpu_probe_fail_inject(2)") <
+        probe.index("loonggpu_display_init(adev)"))
+dc_resources = [extract_function(dc_hw, name) for name in
+                ("loonggpu_dc_irq_quiesce", "loonggpu_dc_release",
+                 "loonggpu_dc_hw_init", "loonggpu_dc_hw_fini")]
 display_parts = [lg200[lg200.index("#define LOONGGPU_DC_IRQ_VSYNC0"):
                          lg200.index("static bool lg200_scanout_position")],
                  extract_function(dp, "lg200_dp_read_revision"),
@@ -42,6 +51,7 @@ display_parts = [lg200[lg200.index("#define LOONGGPU_DC_IRQ_VSYNC0"):
                  extract_function(lg200, "lg200_irq_quiesce"),
                  extract_function(lg200, "lg200_irq_install"),
                  extract_function(lg200, "lg200_irq_remove"),
+                 extract_function(lg200, "lg200_irq_sync"),
                  extract_function(dc_hw, "loonggpu_dc_irq_quiesce")]
 for name in ("loonggpu_record_restore_error",
              "loonggpu_dc_irq_handler", "loonggpu_display_irq_fini",
@@ -80,6 +90,9 @@ with tempfile.TemporaryDirectory(prefix="loonggpu-ih-") as directory:
     (path / "flip-notify.inc").write_text(header[start:header.index("};", start) + 2])
     for fixture, include, functions in (("ih-lifecycle-v2.c", "production.inc", parts),
                                          ("dc-irq.c", "dc-irq.inc", display_parts),
+                                         ("dc-resources.c", "dc-resources.inc", dc_resources),
+                                         ("dc-supplier.c", "dc-supplier.inc", [
+                                             extract_function(dc_hw, "lg200_dc_link_supplier")]),
                                          ("dc-timing.c", "timing.inc", timing),
                                          ("dc-scanout.c", "scanout.inc", [
                                              extract_function(lg200, "lg200_scanout_position"),

@@ -2111,6 +2111,11 @@ static int lg200_irq_install(struct loonggpu_dc_hw *hw, irq_handler_t handler, v
 	return request_irq(hw->irq, handler, 0, "loonggpu-dc", data);
 }
 
+static void lg200_irq_sync(struct loonggpu_dc_hw *hw)
+{
+	synchronize_irq(hw->irq);
+}
+
 static void lg200_irq_remove(struct loonggpu_dc_hw *hw, void *data)
 {
 	free_irq(hw->irq, data);
@@ -2127,6 +2132,12 @@ static u32 lg200_vblank_counter(struct loonggpu_dc_hw *hw, u32 link)
 
 const struct loonggpu_dc_backend_ops loonggpu_dc_lg200_ops = {
 	.name = "lg200",
+	.generation = LOONGGPU_DC_LG200,
+	.link_supplier = lg200_dc_link_supplier,
+	.acquire = lg200_dc_acquire,
+	.release = lg200_dc_release,
+	.crtc_index = lg200_crtc_index,
+	.irq_sync = lg200_irq_sync,
 	.irq_ack = lg200_irq_ack,
 	.hpd_supported = lg200_hpd_supported,
 	.hpd_set = lg200_hpd_set,

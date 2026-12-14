@@ -36,7 +36,10 @@ struct loonggpu_dc_flip_notify {
 	void *data;
 };
 
-int loonggpu_dc_link_supplier(struct pci_dev *gpu);
+extern const struct loonggpu_dc_backend_ops loonggpu_dc_lg200_ops;
+int lg200_dc_link_supplier(struct pci_dev *gpu);
+int lg200_dc_acquire(struct loonggpu_device *adev, struct loonggpu_dc_hw *hw);
+void lg200_dc_release(struct loonggpu_dc_hw *hw);
 
 /* Which display controller generation this kernel speaks to. */
 enum loonggpu_dc_generation {
@@ -52,6 +55,12 @@ enum loonggpu_dc_generation {
  */
 struct loonggpu_dc_backend_ops {
 	const char *name;
+	enum loonggpu_dc_generation generation;
+	int (*link_supplier)(struct pci_dev *gpu);
+	int (*acquire)(struct loonggpu_device *adev, struct loonggpu_dc_hw *hw);
+	void (*release)(struct loonggpu_dc_hw *hw);
+	u32 (*crtc_index)(struct loonggpu_dc_hw *hw, u32 link);
+	void (*irq_sync)(struct loonggpu_dc_hw *hw);
 	void (*irq_quiesce)(struct loonggpu_dc_hw *hw);
 	int (*irq_install)(struct loonggpu_dc_hw *hw, irq_handler_t handler, void *data);
 	void (*irq_remove)(struct loonggpu_dc_hw *hw, void *data);
@@ -110,7 +119,6 @@ struct loonggpu_dc_hw {
 	void __iomem *mmio;
 	void __iomem *io_base;	/* PCH chip-config window (HDMI PHY CR access) */
 	resource_size_t mmio_len;
-	enum loonggpu_dc_generation generation;
 	const struct loonggpu_dc_backend_ops *ops;
 	const struct loonggpu_dc_regs *regs;
 	u32 links;

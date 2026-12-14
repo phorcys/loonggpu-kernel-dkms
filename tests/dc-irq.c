@@ -50,6 +50,7 @@ struct test_ops {
 	void (*irq_quiesce)(struct loonggpu_dc_hw *);
 	int (*irq_install)(struct loonggpu_dc_hw *, irq_handler_t, void *);
 	void (*irq_remove)(struct loonggpu_dc_hw *, void *);
+	void (*irq_sync)(struct loonggpu_dc_hw *);
 	bool (*irq_ack)(struct loonggpu_dc_hw *hw, u32 *vblank_links, bool *hpd);
 	bool (*hpd_supported)(struct loonggpu_dc_hw *hw, u32 link);
 	void (*hpd_set)(struct loonggpu_dc_hw *hw, bool enable);
@@ -360,7 +361,7 @@ int main(void)
 	struct pci_dev pci = { .irq = 17 };
 	struct drm_device drm = { 0 };
 	const struct test_ops ops = { lg200_irq_quiesce, lg200_irq_install,
-				      lg200_irq_remove, lg200_irq_ack, lg200_hpd_supported,
+				      lg200_irq_remove, lg200_irq_sync, lg200_irq_ack, lg200_hpd_supported,
 				      lg200_hpd_set, lg200_vblank_set, true, U32_MAX };
 	struct loonggpu_dc_hw hw = { .ops = &ops, .regs = &layout, .mmio = mmio, .pdev = &pci,
 		.irq_vectors = true, .links = 2, .link_type = { LOONGGPU_DC_LINK_EDP, LOONGGPU_DC_LINK_HDMI } };

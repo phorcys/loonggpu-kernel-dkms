@@ -11,9 +11,6 @@
 #include "loonggpu_dc_i2c.h"
 #include "loonggpu_drv.h"
 
-extern const struct loonggpu_dc_backend_ops loonggpu_dc_lg200_ops;
-extern const struct loonggpu_dc_backend_ops loonggpu_dc_lg210_ops;
-
 /* Function 1 of the GPU slot.  Vendor/device ids come from the same card. */
 #define LOONGGPU_DC_PCI_DEV		0x7a46
 #define LOONGGPU_DC_BAR			0
@@ -21,7 +18,7 @@ extern const struct loonggpu_dc_backend_ops loonggpu_dc_lg210_ops;
 static struct pci_driver loonggpu_dc_pci_driver;
 
 /* Called from the consumer's probe, before acquiring any GPU/DC resources. */
-int loonggpu_dc_link_supplier(struct pci_dev *gpu)
+int lg200_dc_link_supplier(struct pci_dev *gpu)
 {
 	struct device_link *link;
 	struct pci_dev *dc;
@@ -65,10 +62,9 @@ void loonggpu_dc_irq_quiesce(struct loonggpu_dc_hw *hw)
 		hw->ops->irq_quiesce(hw);
 }
 
-int loonggpu_dc_hw_init(struct loonggpu_device *adev)
+int lg200_dc_acquire(struct loonggpu_device *adev, struct loonggpu_dc_hw *hw)
 {
 	struct pci_dev *pdev = adev->pdev;
-	struct loonggpu_dc_hw *hw;
 	struct pci_dev *dc_pdev;
 	int ret;
 
@@ -78,8 +74,6 @@ int loonggpu_dc_hw_init(struct loonggpu_device *adev)
 	 * device link, takes its own DC enable reference, regions, BAR mapping
 	 * and KMS IRQ handler. dc_hw_fini releases only that consumer ownership.
 	 */
-	if (adev->family != LOONGGPU_FAMILY_LG200)
-		return -ENODEV;
 	dc_pdev = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
 	if (!dc_pdev)
 		return -ENODEV;
@@ -88,19 +82,6 @@ int loonggpu_dc_hw_init(struct loonggpu_device *adev)
 	    dc_pdev->device != LOONGGPU_DC_PCI_DEV) {
 		pci_dev_put(dc_pdev);
 		return -ENODEV;
-	}
-
-	/*
-	 * drmm, not devm: this object is used by the drmm teardown actions
-	 * (display_fini/dc_hw_fini) and drm_dev_put is itself a devres callback, so
-	 * a devm allocation here is freed BEFORE those actions run - on a failed
-	 * probe, which never reaches ->remove(), that is a use-after-free
-	 * (kms-audit-2 P0-1).  drmm memory is released after the drmm actions.
-	 */
-	hw = drmm_kzalloc(&adev->drm, sizeof(*hw), GFP_KERNEL);
-	if (!hw) {
-		pci_dev_put(dc_pdev);
-		return -ENOMEM;
 	}
 
 	ret = pci_enable_device_mem(dc_pdev);
@@ -146,60 +127,63 @@ int loonggpu_dc_hw_init(struct loonggpu_device *adev)
 		dev_info(&pdev->dev, "DC irq %d\n", hw->irq);
 	else
 		dev_warn(&pdev->dev, "DC has no interrupt line\n");
+	dev_info(&pdev->dev, "GPU rev %#x, sibling DC %s rev %#x, backend %s, BAR%d %llu bytes\n",
+		 pdev->revision, pci_name(dc_pdev), dc_pdev->revision, hw->ops->name,
+		 LOONGGPU_DC_BAR, (unsigned long long)hw->mmio_len);
+	loonggpu_dc_dp_aux_init(hw, &adev->drm);
+	return 0;
+}
+
+void lg200_dc_release(struct loonggpu_dc_hw *hw)
+{
+	pci_iounmap(hw->pdev, hw->mmio);
+	pci_release_mem_regions(hw->pdev);
+	pci_disable_device(hw->pdev);
+	pci_dev_put(hw->pdev);
+}
+
+static void loonggpu_dc_release(struct loonggpu_dc_hw *hw)
+{
+	loonggpu_dc_irq_quiesce(hw);
+	if (hw->ops->fini)
+		hw->ops->fini(hw);
+	hw->ops->release(hw);
+}
+
+int loonggpu_dc_hw_init(struct loonggpu_device *adev)
+{
+	const struct loonggpu_dc_backend_ops *ops = adev->chip->dc;
+	struct loonggpu_dc_hw *hw;
+	int ret;
+
+	if (!ops || !ops->acquire || !ops->release || !ops->init || !ops->crtc_index)
+		return -EOPNOTSUPP;
+
+	/* KMS teardown runs through drmm after devres can already be gone. */
+	hw = drmm_kzalloc(&adev->drm, sizeof(*hw), GFP_KERNEL);
+	if (!hw)
+		return -ENOMEM;
+	hw->ops = ops;
 	hw->vram_base = adev->vram_base;
 	hw->vram_size = adev->vram_size;
+	ret = ops->acquire(adev, hw);
+	if (ret)
+		return ret;
 
-	hw->generation = LOONGGPU_DC_LG200;
-	hw->ops = &loonggpu_dc_lg200_ops;
-	dev_info(&pdev->dev, "GPU rev %#x, sibling DC %s rev %#x, backend %s\n",
-		 pdev->revision, pci_name(dc_pdev), dc_pdev->revision, hw->ops->name);
-
-	/*
-	 * A generation whose register layer is not implemented is reported, not
-	 * fatal: the GPU half of the driver is still usable, and the KMS objects
-	 * turn the refusal into "no outputs".
-	 */
-	loonggpu_dc_dp_aux_init(hw, &adev->drm);
-	if (hw->ops && hw->ops->init) {
-		ret = hw->ops->init(hw);
-		if (ret) {
-			loonggpu_dc_irq_quiesce(hw);
-			if (hw->ops->fini)
-				hw->ops->fini(hw);
-			pci_iounmap(dc_pdev, hw->mmio);
-			pci_release_mem_regions(dc_pdev);
-			pci_disable_device(dc_pdev);
-			pci_dev_put(dc_pdev);
-			return ret;
-		}
+	ret = ops->init(hw);
+	if (ret) {
+		loonggpu_dc_release(hw);
+		return ret;
 	}
-
 	adev->dc_hw = hw;
-
-	dev_info(&pdev->dev, "DC function %s, BAR%d %llu bytes\n",
-		 pci_name(dc_pdev), LOONGGPU_DC_BAR,
-		 (unsigned long long)hw->mmio_len);
-
 	return 0;
 }
 
 void loonggpu_dc_hw_fini(struct loonggpu_device *adev)
 {
-	struct loonggpu_dc_hw *hw = adev->dc_hw;
-
-	if (!hw)
+	if (!adev->dc_hw)
 		return;
-
-	/* Also covers failure before KMS/IRQ ownership was established. */
-	loonggpu_dc_irq_quiesce(hw);
-	if (hw->ops && hw->ops->fini)
-		hw->ops->fini(hw);
-
-	/* No vectors were allocated: hw->irq is the INTx line of the function. */
-	pci_iounmap(hw->pdev, hw->mmio);
-	pci_release_mem_regions(hw->pdev);
-	pci_disable_device(hw->pdev);
-	pci_dev_put(hw->pdev);
+	loonggpu_dc_release(adev->dc_hw);
 	adev->dc_hw = NULL;
 }
 

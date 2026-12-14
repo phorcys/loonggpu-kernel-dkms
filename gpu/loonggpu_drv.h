@@ -98,6 +98,7 @@ struct loonggpu_chip_info {
 	u32 num_cu, va_bits, dma_bits;
 	u32 ih_size_field;
 	const char *firmware;
+	const struct loonggpu_dc_backend_ops *dc;
 };
 
 struct loonggpu_device {

@@ -76,35 +76,35 @@ int main(void)
 {
 	reset();
 	present = false;
-	assert(!loonggpu_dc_link_supplier(&gpu) && !additions);
+	assert(!lg200_dc_link_supplier(&gpu) && !additions);
 	for (int mismatch = 0; mismatch < 2; mismatch++) {
 		reset();
 		if (mismatch)
 			dc.device++;
 		else
 			dc.vendor++;
-		assert(!loonggpu_dc_link_supplier(&gpu) && !additions);
+		assert(!lg200_dc_link_supplier(&gpu) && !additions);
 	}
 	reset();
 	allocation_fails = true;
-	assert(loonggpu_dc_link_supplier(&gpu) == -ENOMEM && additions == 1);
+	assert(lg200_dc_link_supplier(&gpu) == -ENOMEM && additions == 1);
 	for (int status = 0; status <= DL_DEV_UNBINDING; status++) {
 		reset();
 		dc.dev.links.status = status;
-		assert(loonggpu_dc_link_supplier(&gpu) ==
+		assert(lg200_dc_link_supplier(&gpu) ==
 		       (status == DL_DEV_DRIVER_BOUND ? 0 : -EPROBE_DEFER));
 		assert(additions == 1);
 	}
 	reset();
 	dc.driver = &foreign_driver;
-	assert(loonggpu_dc_link_supplier(&gpu) == -EBUSY);
+	assert(lg200_dc_link_supplier(&gpu) == -EBUSY);
 	reset();
 	ready_after_add = DL_DEV_UNBINDING;
-	assert(loonggpu_dc_link_supplier(&gpu) == -EPROBE_DEFER);
+	assert(lg200_dc_link_supplier(&gpu) == -EPROBE_DEFER);
 	reset();
 	dc.dev.links.status = DL_DEV_PROBING;
 	ready_after_add = DL_DEV_DRIVER_BOUND;
-	assert(!loonggpu_dc_link_supplier(&gpu));
+	assert(!lg200_dc_link_supplier(&gpu));
 	assert(!references);
 	puts("DC supplier: identity, link direction, readiness, failure and PCI refs PASS");
 	/* Driver-core ordering and automatic link cleanup need kernel evidence. */
