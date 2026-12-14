@@ -158,7 +158,7 @@ struct loonggpu_display {
 	spinlock_t restore_lock;
 	loonggpu_atomic_commit *restore_state;
 	int restore_error;
-	u32 hpd_enable;
+	bool hpd_enable;
 	u32 count;
 	bool ready;
 	/* DRM vblank state exists for either hardware IRQs or software timers. */
@@ -193,39 +193,6 @@ loonggpu_diag_param(dc_vblank, loonggpu_dc_vblank, bool,
 static uint loonggpu_dc_vsync_arm;
 loonggpu_diag_param(dc_vsync_arm, loonggpu_dc_vsync_arm, uint,
 		 "diagnostic: bitmask of DC indexes whose vsync to arm for diagnostics (default: 0 = off)");
-
-/*
- * Interrupt register 0 (0x7C) status bits this driver acts on (manual 27.4.25,
- * manual:854-920): bit 2 = Display0 vsync, i.e. the DC0 block (eDP), bit 0 =
- * Display1 vsync, i.e. DC1 (HDMI/DP).  The enable for status bit n is bit n+16
- * of the same register, so DC0 uses BIT(18) and DC1 uses BIT(16).  Which pair a
- * link needs is decided by the DC block it scans through (manual 27.3), not by
- * the VBIOS link number: a board that enumerates HDMI on link 0 still drives
- * DC1.
- */
-#define LOONGGPU_DC_IRQ_VSYNC0		BIT(2)
-#define LOONGGPU_DC_IRQ_VSYNC1		BIT(0)
-#define LOONGGPU_DC_IRQ_VSYNC0_EN	BIT(18)
-#define LOONGGPU_DC_IRQ_VSYNC1_EN	BIT(16)
-/* Bits 0-15 of 0x7C are write-1-to-clear status, bits 16-31 are enables. */
-#define LOONGGPU_DC_IRQ_ENABLE_MASK	0xffff0000
-/*
- * Interrupt register 0 (0x7C) is status bits 0-15 (write 1 to clear) plus the
- * enable bits 16-31 for status n-16 (manual 27.4.25, manual:845-955).  Bits 13
- * and 14 are the HDMI0/HDMI1 hotplug *status* bits; BIT(16)/BIT(17) are the
- * enables for status bits 0/1, not events, so they must not be in this mask:
- * with them, enabling link-1 vblank turned every vsync into a hotplug re-probe.
- */
-#define LOONGGPU_DC_IRQ_HPD_MASK	(BIT(13) | BIT(14))
-
-/*
- * HDMI hotplug enable: intr0 enable bit 29 drives status bit 13 (HDMI0), per
- * manual 27.4.25 (status bits 0-15, enable = status + 16).  The driver used to
- * write only 0xE0 - the register-1 eDP/DP enable - so HDMI HPD was never
- * unmasked (kms-audit-2 P1-3).  HDMI interface 1 (enable bit 30) is not wired
- * on this part.
- */
-#define LOONGGPU_DC_IRQ_HDMI0_HPD_EN	BIT(29)
 
 static void loonggpu_dc_hpd_work(struct work_struct *work)
 {
@@ -277,59 +244,11 @@ static void loonggpu_record_restore_error(struct loonggpu_display *disp,
 	spin_unlock_irqrestore(&disp->restore_lock, flags);
 }
 
-/* The vsync status bit of the DC block a link scans through (manual 27.3). */
-static u32 loonggpu_link_vsync_status(struct loonggpu_dc_hw *hw, u32 link)
-{
-	if (loonggpu_dc_crtc_index(hw->link_type, link))
-		return LOONGGPU_DC_IRQ_VSYNC1;
-
-	return LOONGGPU_DC_IRQ_VSYNC0;
-}
-
-/* The matching enable bit: status n is enabled by bit n+16 (manual:912-920). */
-static u32 loonggpu_link_vsync_enable(struct loonggpu_dc_hw *hw, u32 link)
-{
-	if (loonggpu_dc_crtc_index(hw->link_type, link))
-		return LOONGGPU_DC_IRQ_VSYNC1_EN;
-
-	return LOONGGPU_DC_IRQ_VSYNC0_EN;
-}
-
-/*
- * Arm or disarm one link's vsync interrupt.  Only the enable half of 0x7C is
- * written: the low half is the write-1-to-clear status, so a read-modify-write
- * of the whole register would acknowledge whatever was latched (and racing a
- * vblank acknowledge can lose an interrupt).
- */
 static void loonggpu_link_set_vsync_irq(struct loonggpu_dc_hw *hw, u32 link,
 					bool enable)
 {
-	u32 bits = loonggpu_link_vsync_enable(hw, link);
-	u32 value;
-	unsigned long flags;
-
-	spin_lock_irqsave(&hw->irq_lock, flags);
-	value = loonggpu_dc_read32(hw, hw->regs->global.intr) &
-		LOONGGPU_DC_IRQ_ENABLE_MASK;
-	if (enable)
-		value |= bits;
-	else
-		value &= ~bits;
-
-	loonggpu_dc_write32(hw, hw->regs->global.intr, value);
-	spin_unlock_irqrestore(&hw->irq_lock, flags);
-
-	/*
-	 * The vsync source is a bring-up unknown: log what the register answers so a
-	 * "the source never latches" report can be told apart from "the enable write
-	 * was lost" (0x7C is status[15:0] + enable[31:16], manual 27.4.25).
-	 */
-	if (loonggpu_dc_vsync_arm) {
-		dev_info(hw->pdev ? &hw->pdev->dev : NULL,
-			 "DC vsync arm link %u %s: 0x7C value=0x%08x readback=0x%08x\n",
-			 link, enable ? "on" : "off", value,
-			 loonggpu_dc_read32(hw, hw->regs->global.intr));
-	}
+	if (hw->ops->vblank_set)
+		hw->ops->vblank_set(hw, link, enable, loonggpu_dc_vsync_arm);
 }
 
 static struct loonggpu_display_link *
@@ -1676,15 +1595,6 @@ static void loonggpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	drm_crtc_vblank_atomic_flush(crtc, state);
 }
 
-/*
- * LOONGGPU_DELTA: LG200 scan position has Y in [31:16] and X in [15:0],
- * opposite to the labels in manual 27.4.22. Both eDP and HDMI IRQ samples
- * match this layout, also used by the vendor's dc_crtc_get_scanoutpos().
- * X counts pixel pairs: its observed wrap is htotal / 2 on eDP 1920x1200
- * and HDMI 1920x1080 and 1024x768. DRM expects pixel units.
- * These observations do not establish the active scan origin or align the
- * vsync counter with vblank start. Keep precise timestamps disabled for now.
- */
 static bool loonggpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 					       bool in_vblank_irq,
 					       int *vpos, int *hpos,
@@ -1694,27 +1604,10 @@ static bool loonggpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 	struct loonggpu_device *adev = to_loonggpu(crtc->dev);
 	struct loonggpu_display_link *dl = loonggpu_crtc_to_link(crtc);
 	struct loonggpu_dc_hw *hw = adev->dc_hw;
-	const struct loonggpu_dc_crtc_regs *regs;
-	u32 pos;
 
-	(void)in_vblank_irq;
-	if (!hw || !hw->regs)
+	if (!hw || !hw->ops || !hw->ops->scanout_position)
 		return false;
-
-	if (stime)
-		*stime = ktime_get();
-	regs = &hw->regs->crtc[loonggpu_dc_crtc_index(hw->link_type, dl->link)];
-	pos = loonggpu_dc_read32(hw, regs->display_pos);
-	if (etime)
-		*etime = ktime_get();
-
-	*hpos = (int)(pos & 0xffff) * 2;
-	*vpos = (int)(pos >> 16);
-	if (*hpos >= mode->crtc_htotal || *vpos >= mode->crtc_vtotal)
-		return false;
-	if (*vpos >= mode->crtc_vdisplay)
-		*vpos -= mode->crtc_vtotal;
-	return true;
+	return hw->ops->scanout_position(hw, dl->link, vpos, hpos, stime, etime, mode);
 }
 
 static const struct drm_crtc_helper_funcs loonggpu_crtc_helper_funcs = {
@@ -2045,61 +1938,22 @@ static irqreturn_t loonggpu_dc_irq_handler(int irq, void *arg)
 {
 	struct loonggpu_display *disp = arg;
 	struct loonggpu_dc_hw *hw = to_loonggpu(disp->drm)->dc_hw;
-	u32 status, status1, intr;
-	unsigned long flags;
-	bool hpd = false;
+	u32 i, vblank_links;
+	bool hpd;
 
-	if (!hw)
-		return IRQ_NONE;
-
-	spin_lock_irqsave(&hw->irq_lock, flags);
-	intr = loonggpu_dc_read32(hw, hw->regs->global.intr);
-	status = (intr & LOONGGPU_DC_IRQ_STATUS_MASK) & (intr >> 16);
-	status1 = loonggpu_dc_read32(hw, hw->regs->global.intr_1) &
-		  loonggpu_dc_read32(hw, hw->regs->global.intr_en) &
-		  LOONGGPU_DC_IRQ1_MASK;
-	if (status)
-		loonggpu_dc_write32(hw, hw->regs->global.intr,
-				    (intr & LOONGGPU_DC_IRQ_ENABLE_MASK) | status);
-	if (status1)
-		loonggpu_dc_write32(hw, hw->regs->global.intr_1, status1);
-	spin_unlock_irqrestore(&hw->irq_lock, flags);
-
-	if (!status && !status1)
+	if (!hw || !hw->ops->irq_ack(hw, &vblank_links, &hpd))
 		return IRQ_NONE;
 
 	atomic64_inc(&disp->irq_count);
+	for (i = 0; i < disp->count; i++) {
+		struct loonggpu_display_link *dl = &disp->link[i];
 
-	{
-		u32 i;
-
-		/*
-		 * The link array is compacted by the VBIOS (a machine may only
-		 * populate link 1), so each object is matched against the link
-		 * number it was built for.  The vsync *bit* depends on the DC block
-		 * that link scans through (manual 27.3: DC0 = eDP, DC1 = HDMI/DP),
-		 * which is why it is looked up instead of being hardcoded to the
-		 * link index.
-		 */
-		for (i = 0; i < disp->count; i++) {
-			struct loonggpu_display_link *dl = &disp->link[i];
-
-			if (!(status & loonggpu_link_vsync_status(hw,
-								  dl->link)))
-				continue;
-
-			dl->vblank_irqs++;
-			if (disp->hardware_vblank)
-				loonggpu_flip_vblank(dl);
-		}
+		if (!(vblank_links & BIT(dl->link)))
+			continue;
+		dl->vblank_irqs++;
+		if (disp->hardware_vblank)
+			loonggpu_flip_vblank(dl);
 	}
-
-	if (status & LOONGGPU_DC_IRQ_HPD_MASK)
-		hpd = true;
-
-	/* Long HPD and short link-status pulses both require a reprobe. */
-	if (status1)
-		hpd = true;
 
 	if (hpd) {
 		atomic64_inc(&disp->hpd_irq_count);
@@ -2445,26 +2299,11 @@ static void loonggpu_display_irq_fini(struct loonggpu_display *disp,
 	}
 }
 
-/* Preserve vblank enables and never acknowledge unrelated W1C status. */
 static void loonggpu_display_hpd_set(struct loonggpu_display *disp,
 				     struct loonggpu_dc_hw *hw, bool enable)
 {
-	unsigned long flags;
-	u32 intr;
-
-	if (!hw || !hw->irq_installed || !disp->hpd_enable)
-		return;
-
-	spin_lock_irqsave(&hw->irq_lock, flags);
-	intr = loonggpu_dc_read32(hw, hw->regs->global.intr) &
-		LOONGGPU_DC_IRQ_ENABLE_MASK;
-	intr &= ~disp->hpd_enable;
-	if (enable)
-		intr |= disp->hpd_enable;
-	loonggpu_dc_write32(hw, hw->regs->global.intr, intr);
-	/* The mask must reach the device before synchronize_irq(). */
-	loonggpu_dc_read32(hw, hw->regs->global.intr);
-	spin_unlock_irqrestore(&hw->irq_lock, flags);
+	if (hw && hw->irq_installed && disp->hpd_enable)
+		hw->ops->hpd_set(hw, enable);
 }
 
 static void loonggpu_display_irq_init(struct loonggpu_display *disp,
@@ -2479,7 +2318,8 @@ static void loonggpu_display_irq_init(struct loonggpu_display *disp,
 	if (!loonggpu_dc_irq)
 		return;
 
-	if (!hw || !hw->ops || !hw->ops->irq_install || !hw->ops->irq_remove)
+	if (!hw || !hw->ops || !hw->ops->irq_install ||
+	    !hw->ops->irq_remove || !hw->ops->irq_ack)
 		return;
 	ret = hw->ops->irq_install(hw, loonggpu_dc_irq_handler, disp);
 	if (ret) {
@@ -2488,19 +2328,20 @@ static void loonggpu_display_irq_init(struct loonggpu_display *disp,
 		return;
 	}
 	hw->irq_installed = true;
-	if (loonggpu_dc_vblank && disp->count && hw->ops->vblank_counter) {
+	if (loonggpu_dc_vblank && disp->count && hw->ops->vblank_counter &&
+	    hw->ops->vblank_set) {
 		disp->hardware_vblank = true;
 		drm->max_vblank_count = hw->ops->max_vblank_count;
 	}
 
-	if (loonggpu_dc_hpd_irq) {
+	if (loonggpu_dc_hpd_irq && hw->ops->hpd_supported && hw->ops->hpd_set) {
 		for (i = 0; i < disp->count; i++) {
 			struct loonggpu_display_link *dl = &disp->link[i];
 
-			if (hw->link_type[dl->link] != LOONGGPU_DC_LINK_HDMI)
+			if (!hw->ops->hpd_supported(hw, dl->link))
 				continue;
 			dl->connector.polled = DRM_CONNECTOR_POLL_HPD;
-			disp->hpd_enable |= LOONGGPU_DC_IRQ_HDMI0_HPD_EN;
+			disp->hpd_enable = true;
 		}
 	}
 	loonggpu_display_hpd_set(disp, hw, true);

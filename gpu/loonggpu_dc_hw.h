@@ -55,6 +55,13 @@ struct loonggpu_dc_backend_ops {
 	void (*irq_quiesce)(struct loonggpu_dc_hw *hw);
 	int (*irq_install)(struct loonggpu_dc_hw *hw, irq_handler_t handler, void *data);
 	void (*irq_remove)(struct loonggpu_dc_hw *hw, void *data);
+	bool (*irq_ack)(struct loonggpu_dc_hw *hw, u32 *vblank_links, bool *hpd);
+	bool (*hpd_supported)(struct loonggpu_dc_hw *hw, u32 link);
+	void (*hpd_set)(struct loonggpu_dc_hw *hw, bool enable);
+	void (*vblank_set)(struct loonggpu_dc_hw *hw, u32 link, bool enable, bool trace);
+	bool (*scanout_position)(struct loonggpu_dc_hw *hw, u32 link,
+				 int *vpos, int *hpos, ktime_t *stime, ktime_t *etime,
+				 const struct drm_display_mode *mode);
 	u32 (*vblank_counter)(struct loonggpu_dc_hw *hw, u32 link);
 	u32 max_vblank_count;
 	int (*init)(struct loonggpu_dc_hw *hw);

@@ -50,7 +50,10 @@ struct test_ops {
 	void (*irq_quiesce)(struct loonggpu_dc_hw *);
 	int (*irq_install)(struct loonggpu_dc_hw *, irq_handler_t, void *);
 	void (*irq_remove)(struct loonggpu_dc_hw *, void *);
-	bool vblank_counter;
+	bool (*irq_ack)(struct loonggpu_dc_hw *hw, u32 *vblank_links, bool *hpd);
+	bool (*hpd_supported)(struct loonggpu_dc_hw *hw, u32 link);
+	void (*hpd_set)(struct loonggpu_dc_hw *hw, bool enable);
+	void (*vblank_set)(struct loonggpu_dc_hw *hw, u32 link, bool enable, bool trace);	bool vblank_counter;
 	u32 max_vblank_count;
 };
 struct loonggpu_dc_hw {
@@ -61,6 +64,7 @@ struct loonggpu_dc_hw {
 	struct pci_dev *pdev;
 	int irq, irq_lock;
 	bool irq_vectors, irq_installed;
+	u32 links;
 	u8 link_type[2];
 };
 struct loonggpu_display_link {
@@ -348,9 +352,10 @@ int main(void)
 	struct pci_dev pci = { .irq = 17 };
 	struct drm_device drm = { 0 };
 	const struct test_ops ops = { lg200_irq_quiesce, lg200_irq_install,
-				      lg200_irq_remove, true, U32_MAX };
+				      lg200_irq_remove, lg200_irq_ack, lg200_hpd_supported,
+				      lg200_hpd_set, lg200_vblank_set, true, U32_MAX };
 	struct loonggpu_dc_hw hw = { .ops = &ops, .regs = &layout, .mmio = mmio, .pdev = &pci,
-		.irq_vectors = true, .link_type = { LOONGGPU_DC_LINK_EDP, LOONGGPU_DC_LINK_HDMI } };
+		.irq_vectors = true, .links = 2, .link_type = { LOONGGPU_DC_LINK_EDP, LOONGGPU_DC_LINK_HDMI } };
 	struct loonggpu_display disp = { .drm = &drm, .count = 2,
 		.link = {{ .link = 0 }, { .link = 1 }} };
 
@@ -421,7 +426,11 @@ int main(void)
 	loonggpu_dc_irq = loonggpu_dc_vblank = true;
 	hw.irq_vectors = true;
 	loonggpu_display_irq_init(&disp, &hw);
-	mmio[0] = BIT(18) | BIT(16) | BIT(2) | BIT(0) | BIT(13);
+	mmio[0] = BIT(2) | BIT(0) | BIT(13);
+	ops.vblank_set(&hw, 1, true, false);
+	assert(mmio[0] == (BIT(16) | BIT(2) | BIT(0) | BIT(13)));
+	ops.vblank_set(&hw, 0, true, false);
+	assert(mmio[0] == (BIT(18) | BIT(16) | BIT(2) | BIT(0) | BIT(13)));
 	mmio[1] = 15; /* Masked DP/eDP pulses must not dispatch. */
 	assert(loonggpu_dc_irq_handler(17, &disp) == IRQ_HANDLED);
 	assert(disp.link[0].crtc.events == 1 && disp.link[1].crtc.events == 1);

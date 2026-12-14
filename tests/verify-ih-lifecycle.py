@@ -33,14 +33,17 @@ display = (gpu / "loonggpu_display.c").read_text()
 dc_hw = (gpu / "loonggpu_dc_hw.c").read_text()
 lg200 = (gpu / "loonggpu_dc_lg200.c").read_text()
 dp = (gpu / "loonggpu_dc_dp.c").read_text()
-display_parts = [display[display.index("#define LOONGGPU_DC_IRQ_VSYNC0"):
-                         display.index("static void loonggpu_dc_hpd_work")],
+display_parts = [lg200[lg200.index("#define LOONGGPU_DC_IRQ_VSYNC0"):
+                         lg200.index("static bool lg200_scanout_position")],
                  extract_function(dp, "lg200_dp_read_revision"),
+                 extract_function(lg200, "lg200_irq_ack"),
+                 extract_function(lg200, "lg200_hpd_supported"),
+                 extract_function(lg200, "lg200_hpd_set"),
                  extract_function(lg200, "lg200_irq_quiesce"),
                  extract_function(lg200, "lg200_irq_install"),
                  extract_function(lg200, "lg200_irq_remove"),
                  extract_function(dc_hw, "loonggpu_dc_irq_quiesce")]
-for name in ("loonggpu_record_restore_error", "loonggpu_link_vsync_status",
+for name in ("loonggpu_record_restore_error",
              "loonggpu_dc_irq_handler", "loonggpu_display_irq_fini",
              "loonggpu_display_hpd_set", "loonggpu_display_irq_init",
              "loonggpu_display_suspend", "loonggpu_display_restore_modeset",
@@ -71,6 +74,9 @@ with tempfile.TemporaryDirectory(prefix="loonggpu-ih-") as directory:
     path = Path(directory)
     for fixture, include, functions in (("ih-lifecycle-v2.c", "production.inc", parts),
                                          ("dc-irq.c", "dc-irq.inc", display_parts),
+                                         ("dc-scanout.c", "scanout.inc", [
+                                             extract_function(lg200, "lg200_scanout_position"),
+                                             extract_function(display, "loonggpu_crtc_get_scanout_position")]),
                                          ("dc-hdmi-pll.c", "hdmi-pll.inc", [pll]),
                                          ("dc-hdmi-cr.c", "hdmi-cr.inc", hdmi_cr),
                                          ("dc-hdmi-enable.c", "hdmi-enable.inc", hdmi_enable),

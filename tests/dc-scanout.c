@@ -8,7 +8,14 @@ typedef uint32_t u32;
 typedef int64_t ktime_t;
 struct loonggpu_dc_crtc_regs { u32 display_pos; };
 struct loonggpu_dc_regs { struct loonggpu_dc_crtc_regs crtc[2]; };
+struct loonggpu_dc_hw;
+struct drm_display_mode;
+struct test_ops {
+	bool (*scanout_position)(struct loonggpu_dc_hw *, u32, int *, int *,
+				 ktime_t *, ktime_t *, const struct drm_display_mode *);
+};
 struct loonggpu_dc_hw {
+	const struct test_ops *ops;
 	const struct loonggpu_dc_regs *regs;
 	u32 link_type[2];
 };
@@ -47,7 +54,8 @@ static u32 loonggpu_dc_read32(struct loonggpu_dc_hw *hw, u32 reg)
 int main(void)
 {
 	const struct loonggpu_dc_regs regs = { .crtc = { {0x70}, {0x470} } };
-	struct loonggpu_dc_hw hw = { .regs = &regs, .link_type = {1, 0} };
+	const struct test_ops ops = { lg200_scanout_position };
+	struct loonggpu_dc_hw hw = { .ops = &ops, .regs = &regs, .link_type = {1, 0} };
 	struct loonggpu_device adev = { .dc_hw = &hw };
 	struct loonggpu_display_link link = {0};
 	struct drm_crtc crtc = { .dev = &adev, .link = &link };
