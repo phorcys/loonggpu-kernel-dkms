@@ -668,14 +668,28 @@ void loonggpu_bo_dma_sync(struct loonggpu_bo *bo, enum dma_data_direction dir)
 	}
 }
 
+void loonggpu_bo_zero_pt(struct loonggpu_bo *bo, size_t bytes)
+{
+	if (bo->is_iomem)
+		memset_io(bo->kptr, 0, bytes);
+	else
+		memset(bo->kptr, 0, bytes);
+	loonggpu_bo_flush_writes(bo, bytes / sizeof(u64) - 1);
+}
+
 u64 loonggpu_bo_read64(struct loonggpu_bo *bo, unsigned int index)
 {
-	return ((u64 *)bo->kptr)[index];
+	if (bo->is_iomem)
+		return readq(bo->kptr + index * sizeof(u64));
+	return READ_ONCE(((u64 *)bo->kptr)[index]);
 }
 
 void loonggpu_bo_write64(struct loonggpu_bo *bo, unsigned int index, u64 value)
 {
-	((u64 *)bo->kptr)[index] = value;
+	if (bo->is_iomem)
+		writeq(value, bo->kptr + index * sizeof(u64));
+	else
+		WRITE_ONCE(((u64 *)bo->kptr)[index], value);
 	wmb();
 }
 
@@ -692,7 +706,7 @@ void loonggpu_bo_write64(struct loonggpu_bo *bo, unsigned int index, u64 value)
  */
 void loonggpu_bo_flush_writes(struct loonggpu_bo *bo, unsigned int index)
 {
-	(void)*(volatile u64 *)&((u64 *)bo->kptr)[index];
+	(void)loonggpu_bo_read64(bo, index);
 	mb();
 }
 

@@ -128,12 +128,8 @@ static int loonggpu_vm_pt_bo_alloc(struct loonggpu_vm *vm,
 	if (IS_ERR(bo))
 		return PTR_ERR(bo);
 
-	if (bo->is_iomem)
-		memset_io(bo->kptr, 0, LOONGGPU_PAGE_SIZE);
-	else
-		memset(bo->kptr, 0, LOONGGPU_PAGE_SIZE);
-	/* Zero entries must reach memory before a parent PDE exposes this BO. */
-	loonggpu_bo_flush_writes(bo, LOONGGPU_PTE_COUNT - 1);
+	/* Publish zero entries before installing a parent PDE. */
+	loonggpu_bo_zero_pt(bo, LOONGGPU_PAGE_SIZE);
 	*out = bo;
 	return 0;
 }
@@ -296,9 +292,7 @@ void loonggpu_vm_release_pins(struct list_head *released)
 
 static int loonggpu_vm_get_leaf(struct loonggpu_vm *vm, u64 va,
 				struct loonggpu_bo **leaf);
-static u64 loonggpu_bo_pte_base(struct loonggpu_bo *bo);
-static int loonggpu_vm_sg_page_dma(struct sg_table *sgt, u64 index,
-				   dma_addr_t *dma);
+static int loonggpu_vm_pte_address(struct loonggpu_bo *bo, u64 offset, u64 *addr);
 
 /* Resolve a client VA the way the tree records it: drm_gpuva_find() does not
  * return these mappings on this kernel, iteration is the reliable lookup. */
@@ -361,37 +355,10 @@ busy:
  */
 static u64 loonggpu_vm_bo_pte(struct loonggpu_bo *bo, u64 off, u64 flags)
 {
-	struct ttm_resource *res = bo->tbo.resource;
 	u64 addr;
 
-	if (off >= bo->size)
+	if (loonggpu_vm_pte_address(bo, off & ~(LOONGGPU_PAGE_SIZE - 1), &addr))
 		return 0;
-
-	/* TT/imported PTEs name DMA pages, not the BO's GART virtual address. */
-	if (res && res->mem_type != TTM_PL_VRAM) {
-		u64 index = off >> PAGE_SHIFT;
-		dma_addr_t dma = 0;
-		bool ok = false;
-
-		if (bo->tbo.ttm && bo->tbo.ttm->dma_address &&
-		    index < bo->tbo.ttm->num_pages) {
-			dma = bo->tbo.ttm->dma_address[index];
-			ok = dma != 0;
-		} else if (bo->tbo.ttm && bo->tbo.ttm->pages &&
-			   index < bo->tbo.ttm->num_pages) {
-			dma = page_to_phys(bo->tbo.ttm->pages[index]);
-			ok = dma != 0;
-		} else if (bo->tbo.ttm &&
-			   !loonggpu_vm_sg_page_dma(bo->tbo.ttm->sg, index, &dma)) {
-			ok = dma != 0;
-		}
-		if (!ok)
-			return 0;
-		addr = dma;
-	} else {
-		addr = loonggpu_bo_pte_base(bo) + off;
-	}
-
 	return loonggpu_pte_encode(addr, flags | LOONGGPU_PTE_VALID);
 }
 
@@ -1314,77 +1281,29 @@ out_unlock:
  */
 #define LOONGGPU_VRAM_WINDOW	0x1000000000000ull
 
-static u64 loonggpu_bo_pte_base(struct loonggpu_bo *bo)
+/* A reservation or pin stabilizes the populated TT. The TTM pool maps
+ * native pages and PRIME imports populate the same array from the mapped
+ * attachment. Neither CPU physical addresses nor an unpopulated SG table
+ * are a substitute for that mapping.
+ */
+static int loonggpu_vm_pte_address(struct loonggpu_bo *bo, u64 offset, u64 *addr)
 {
 	struct ttm_resource *res = bo->tbo.resource;
-
-	if (res && res->mem_type == TTM_PL_VRAM)
-		return LOONGGPU_VRAM_WINDOW +
-		       ((u64)res->start << PAGE_SHIFT);
-
-	return loonggpu_bo_gpu_offset(bo);
-}
-
-/*
- * DMA address of CPU page @index in a scatter-gather table.
- *
- * A PRIME import is a ttm_bo_type_sg buffer: ttm->pages is NULL and the address
- * array is normally filled by loonggpu_ttm_tt_populate() from the sg table.
- * This is the fallback for the case where only the (dma-mapped) sg table is
- * available.  The dma-buf/drm_prime helpers lay the entries out in CPU pages,
- * so the index resolves by page count.
- */
-static int loonggpu_vm_sg_page_dma(struct sg_table *sgt, u64 index,
-				   dma_addr_t *dma)
-{
-	struct scatterlist *s;
-	unsigned int i;
-	u64 page = 0;
-
-	if (!sgt || !sgt->sgl)
-		return -EINVAL;
-
-	for_each_sgtable_dma_sg(sgt, s, i) {
-		u64 pages = sg_dma_len(s) >> PAGE_SHIFT;
-
-		if (index < page + pages) {
-			*dma = sg_dma_address(s) + (index - page) * PAGE_SIZE;
-			return 0;
-		}
-		page += pages;
-	}
-
-	return -ENOENT;
-}
-
-/* Resolve an address under the BO reservation, with residency pinned. */
-static int loonggpu_vm_pte_address(struct loonggpu_bo *bo, u64 offset,
-				   u64 *addr)
-{
 	struct ttm_tt *tt = bo->tbo.ttm;
 	u64 index = offset >> PAGE_SHIFT;
-	dma_addr_t dma = 0;
 
-	if (!bo->tbo.resource)
+	if (!res || offset >= bo->size || (offset & (LOONGGPU_PAGE_SIZE - 1)))
 		return -EINVAL;
-	if (bo->tbo.resource->mem_type == TTM_PL_VRAM) {
-		*addr = loonggpu_bo_pte_base(bo) + offset;
+	if (res->mem_type == TTM_PL_VRAM) {
+		*addr = LOONGGPU_VRAM_WINDOW + ((u64)res->start << PAGE_SHIFT) + offset;
 		return 0;
 	}
-	if (bo->tbo.resource->mem_type != TTM_PL_TT || !tt)
+	if (res->mem_type != TTM_PL_TT || !tt || !ttm_tt_is_populated(tt) ||
+	    !tt->dma_address || index >= tt->num_pages ||
+	    !loonggpu_tt_dma_valid(tt->dma_address[index]))
 		return -EINVAL;
 
-	/* DMA/sg arrays use CPU page indices. Prefer the populated DMA array. */
-	if (tt->dma_address && index < tt->num_pages)
-		dma = tt->dma_address[index];
-	else if (tt->pages && index < tt->num_pages && tt->pages[index])
-		dma = page_to_phys(tt->pages[index]);
-	else if (loonggpu_vm_sg_page_dma(tt->sg, index, &dma))
-		return -EINVAL;
-	if (!dma)
-		return -EINVAL;
-
-	*addr = dma;
+	*addr = tt->dma_address[index];
 	return 0;
 }
 

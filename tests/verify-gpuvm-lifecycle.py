@@ -29,7 +29,8 @@ def run(fixture, production, includes):
 
 header = (gpu / "loonggpu_gart.h").read_text()
 gart = (gpu / "loonggpu_gart.c").read_text()
-run("gart-lifetime-v2.c", extract_function((gpu / "loonggpu_ttm.c").read_text(),
+dma = extract_function((gpu / "loonggpu_pte.h").read_text(), "loonggpu_tt_dma_valid") + "\n"
+run("gart-lifetime-v2.c", dma + extract_function((gpu / "loonggpu_ttm.c").read_text(),
                                             "loonggpu_bo_unpin") + "\n" +
     gart[gart.index("static int loonggpu_gart_pin"):],
     {"gart-type.inc": header[header.index("#define LOONGGPU_GART_INDEX_BITS"):
@@ -48,3 +49,7 @@ run("chip-v2.c", extract_function(main, "loonggpu_check_hwinf") + "\n" +
     "\n".join(line for line in mmu.splitlines() if line.startswith(
         ("#define LOONGGPU_MMU_ENABLE", "#define LOONGGPU_MMU_EN_FAULT"))) + "\n" +
     extract_function(mmu, "loonggpu_mmuen_value"), {})
+
+vm = (gpu / "loonggpu_vm.c").read_text()
+run("tt-address-v2.c", dma + extract_function(vm[vm.index("#define LOONGGPU_VRAM_WINDOW"):],
+                                      "loonggpu_vm_pte_address"), {})

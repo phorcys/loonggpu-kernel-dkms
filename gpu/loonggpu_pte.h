@@ -81,6 +81,16 @@ _Static_assert(LOONGGPU_PTE_COUNT * LOONGGPU_PTE_SIZE ==
 _Static_assert((LOONGGPU_PTE_ADDR_MASK & (LOONGGPU_PAGE_SIZE - 1)) == 0,
 	       "PTE address mask must be page aligned");
 
+/* The DMA API has already mapped these pages at populate time. Keep
+ * address zero reserved by the LG200 TT paths even on platforms where
+ * zero is a valid DMA mapping. VRAM uses a separate bit-48 window.
+ */
+static inline bool loonggpu_tt_dma_valid(u64 addr)
+{
+	return addr && addr < (1ULL << 40) &&
+	       !(addr & (LOONGGPU_PAGE_SIZE - 1));
+}
+
 static inline u64 loonggpu_pte_encode(u64 gpu_addr, u64 flags)
 {
 	return (gpu_addr & LOONGGPU_PTE_ADDR_MASK) | flags;

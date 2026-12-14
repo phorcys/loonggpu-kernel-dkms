@@ -87,6 +87,7 @@ int loonggpu_bo_pin(struct loonggpu_bo *bo);
 int loonggpu_bo_unpin(struct loonggpu_bo *bo);
 int loonggpu_bo_bind_gart(struct loonggpu_bo *bo);
 void loonggpu_bo_dma_sync(struct loonggpu_bo *bo, enum dma_data_direction dir);
+void loonggpu_bo_zero_pt(struct loonggpu_bo *bo, size_t bytes);
 u64 loonggpu_bo_read64(struct loonggpu_bo *bo, unsigned int index);
 void loonggpu_bo_write64(struct loonggpu_bo *bo, unsigned int index, u64 value);
 /* Read the location just written so the posted write reaches the device. */

@@ -213,6 +213,11 @@ static void loonggpu_bo_flush_writes(struct loonggpu_bo *bo, unsigned int index)
 {
 	access_table(bo, index); flushes++;
 }
+static void loonggpu_bo_zero_pt(struct loonggpu_bo *bo, size_t bytes)
+{
+	assert(bytes <= bo->size);
+	memset(bo->kptr, 0, bytes);
+}
 void loonggpu_gart_fini(struct loonggpu_device *a);
 #include "production.inc"
 static void reset(unsigned int fail)
@@ -273,6 +278,18 @@ int main(void)
 	assert(!loonggpu_gart_bind(&adev, last, 1, dma));
 	assert(loonggpu_gart_read_pte(&adev, last) == 0x20009);
 	unsigned int old_writes = writes;
+	u64 gen = atomic_load(&adev.gart.table_gen);
+	u64 bad[] = {0, 0x20001, 1ULL << 40, 1ULL << 48, UINT64_MAX};
+	for (unsigned int i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		u64 batch[] = {0x40000, bad[i]};
+
+		assert(loonggpu_gart_bind(&adev, 0, 2, batch) == -EINVAL);
+		assert(loonggpu_gart_read_pte(&adev, 0) == 0x20009);
+		assert(loonggpu_gart_read_pte(&adev, 16384) == 0x24009);
+		assert(atomic_load(&adev.gart.table_gen) == gen);
+	}
+	assert(loonggpu_gart_bind(&adev, 0, 1, NULL) == -EINVAL);
+	assert(loonggpu_gart_bind(&adev, 0, 0, dma) == -EINVAL);
 	assert(loonggpu_gart_bind(&adev, last, 2, dma) == -EINVAL);
 	assert(!loonggpu_gart_mapped(&adev, last, 2));
 	loonggpu_gart_unbind(&adev, last, 2);

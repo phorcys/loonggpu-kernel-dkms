@@ -113,7 +113,7 @@ int loonggpu_gart_init(struct loonggpu_device *adev)
 	ret = loonggpu_gart_pin(gart->dummy);
 	if (ret)
 		goto err_dummy_unpinned;
-	memset(gart->dummy->kptr, 0, LOONGGPU_PAGE_SIZE);
+	loonggpu_bo_zero_pt(gart->dummy, LOONGGPU_PAGE_SIZE);
 	/* The safe-address register holds an address the MMU can resolve
 	 * without going through the page tables. */
 	gart->dummy_addr = loonggpu_bo_gpu_offset(gart->dummy);
@@ -129,7 +129,7 @@ int loonggpu_gart_init(struct loonggpu_device *adev)
 	 * The safe page the MMU falls back to is the USAFE register, which
 	 * loonggpu_mmu_enable() already programs with gart->dummy_addr.
 	 */
-	memset(gart->table, 0, gart->storage_bytes);
+	loonggpu_bo_zero_pt(gart->bo, gart->storage_bytes);
 
 	wmb();
 	/* Publish all table metadata and the initialized safe page together. */
@@ -224,21 +224,23 @@ int loonggpu_gart_bind(struct loonggpu_device *adev, u64 offset,
 
 	rcu_read_lock();
 	bo = rcu_dereference(gart->active_bo);
-	if (!bo || offset & (LOONGGPU_PAGE_SIZE - 1) ||
+	if (!bo || !pages || !dma_addr || (offset & (LOONGGPU_PAGE_SIZE - 1)) ||
 	    t + pages > gart->usable_ptes)
 		goto out;
+
+	/* Validate the complete pinned DMA array before changing any PTE. */
+	for (i = 0; i < pages; i++)
+		if (!loonggpu_tt_dma_valid(dma_addr[i]))
+			goto out;
 
 	for (i = 0; i < pages; i++) {
 		u64 addr = dma_addr[i];
 
-		if (!addr)
-			continue;
 		loonggpu_bo_write64(bo, t + i,
 			loonggpu_pte_encode(addr, LOONGGPU_PTE_VALID |
 					  LOONGGPU_PTE_WRITEABLE));
 	}
-	if (pages)
-		loonggpu_bo_flush_writes(bo, t + pages - 1);
+	loonggpu_bo_flush_writes(bo, t + pages - 1);
 	wmb();
 	atomic64_inc(&gart->table_gen);
 	ret = 0;
