@@ -2324,6 +2324,18 @@ static bool loonggpu_vm_idle(struct loonggpu_vm *vm)
 	return dma_resv_test_signaled(resv, DMA_RESV_USAGE_BOOKKEEP);
 }
 
+static u64 loonggpu_vm_private_size(const struct loonggpu_device *adev)
+{
+	return loonggpu_per_vmid && adev->family == LOONGGPU_FAMILY_LG200 ?
+	       LOONGGPU_MQ_SIZE : 0;
+}
+
+u64 loonggpu_vm_va_size(const struct loonggpu_device *adev)
+{
+	return loonggpu_per_vmid ? LOONGGPU_VA_RANGE - loonggpu_vm_private_size(adev) :
+	       LOONGGPU_VM_GART_SLICE;
+}
+
 u32 loonggpu_vm_capacity(const struct loonggpu_device *adev)
 {
 	/* Logical VMs use positive registry IDs. Identity VMs also need a
@@ -2469,8 +2481,7 @@ int loonggpu_vm_create_ioctl(struct drm_device *dev, void *data,
 	}
 
 	/* One native MQ per LG200 VM: ring, byte indices and completion. */
-	private_size = !vm->gart_identity && adev->family == LOONGGPU_FAMILY_LG200 ?
-		       LOONGGPU_MQ_SIZE : 0;
+	private_size = loonggpu_vm_private_size(adev);
 	if (vm->gart_identity)
 		range = LOONGGPU_VM_GART_SLICE;
 	drm_gpuvm_init(&vm->gpuvm, "loonggpu-vm",

@@ -184,6 +184,7 @@ struct loonggpu_vm_pin {
 
 /* Returns a referenced logical VM and advances the device registry cursor. */
 struct loonggpu_vm *loonggpu_vm_next(struct loonggpu_device *adev, unsigned long *index);
+u64 loonggpu_vm_va_size(const struct loonggpu_device *adev);
 /* Configured software admission bound, not currently available slots. */
 u32 loonggpu_vm_capacity(const struct loonggpu_device *adev);
 u64 loonggpu_vm_gtt_end(void);

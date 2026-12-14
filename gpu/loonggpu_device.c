@@ -225,6 +225,9 @@ static int loonggpu_device_query(struct drm_device *dev, void *data,
 		if (adev->family == LOONGGPU_FAMILY_LG200)
 			value |= DRM_LOONGGPU_FEATURE_GPU_TIMESTAMP;
 		break;
+	case DRM_LOONGGPU_PARAM_VM_VA_SIZE:
+		value = loonggpu_vm_va_size(adev);
+		break;
 	case DRM_LOONGGPU_PARAM_MAX_VMS:
 		value = loonggpu_vm_capacity(adev);
 		break;
