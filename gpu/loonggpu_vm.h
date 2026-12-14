@@ -590,6 +590,7 @@ void loonggpu_vm_dump_translation(struct loonggpu_vm *vm,
 /* Debug: the PTE the bind path would write for @va right now (0 = unmapped). */
 u64 loonggpu_vm_expected_pte(struct loonggpu_vm *vm, u64 va);
 /* The leaf entry the engine will walk for @va (0 = no entry).  Process context. */
+u64 loonggpu_vm_snapshot_pt(struct loonggpu_vm *vm, u64 va, u64 pde[2]);
 u64 loonggpu_vm_read_pte(struct loonggpu_vm *vm, u64 va);
 /* The buffer behind @va and the offset inside it, or NULL.  Debug paths only. */
 struct loonggpu_bo *loonggpu_vm_va_bo(struct loonggpu_vm *vm, u64 va,

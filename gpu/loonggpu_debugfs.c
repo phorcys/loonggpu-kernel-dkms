@@ -71,6 +71,56 @@ static void loonggpu_debugfs_exit(struct loonggpu_device *adev, int cookie)
 	drm_dev_exit(cookie);
 }
 
+/* Readers copy one slot under the producer lock. A concurrent wrap can
+ * skip a record but must never mix data from two fault lifetimes.
+ */
+static int loonggpu_faults_show(struct seq_file *m, void *unused)
+{
+	struct loonggpu_device *adev = m->private;
+	unsigned long flags;
+	u64 end, seq;
+	int cookie;
+
+	if (!drm_dev_enter(&adev->drm, &cookie))
+		return -ENODEV;
+	spin_lock_irqsave(&adev->mmu_fault_lock, flags);
+	end = adev->fault_seq;
+	spin_unlock_irqrestore(&adev->mmu_fault_lock, flags);
+	seq_puts(m, "per-ring consumed/last-use order: gfx compute bpipe xdma\n");
+	for (seq = end - min_t(u64, end, LOONGGPU_FAULT_HISTORY) + 1; seq <= end; seq++) {
+		struct loonggpu_fault_record rec;
+		unsigned int i;
+
+		spin_lock_irqsave(&adev->mmu_fault_lock, flags);
+		rec = adev->faults[seq % LOONGGPU_FAULT_HISTORY];
+		spin_unlock_irqrestore(&adev->mmu_fault_lock, flags);
+		if (rec.seq != seq)
+			continue;
+
+		seq_printf(m, "seq=%llu irq_ns=%llu iv=%08x,%08x,%08x,%08x "
+			   "src=%#x vmid=%u pasid=%u addr=%#llx high16=%#x status=%#x domain=%u "
+			   "reset=%u vm=%u owner_pasid=%u owner=%llu residency=%llu result=%s err=%d",
+			   rec.seq, rec.irq_ns, rec.dw[0], rec.dw[1], rec.dw[2], rec.dw[3],
+			   rec.dw[0] & 0xff, rec.dw[0] >> 28, (rec.dw[0] >> 8) & 0xffff,
+			   rec.addr, rec.dw[3] >> 16, (rec.dw[3] >> 16) & 0xfff,
+			   rec.dw[3] >> 28, rec.reset_gen, rec.vm_id, rec.owner_pasid,
+			   rec.owner_epoch, rec.residency_epoch, rec.result, rec.error);
+		if (rec.snapshot_ns) {
+			seq_printf(m, " snapshot_ns=%llu va=%#llx+%#llx access=%#x "
+				   "pgd=%#llx pde=%#llx,%#llx pte=%#llx pt_gen=%llu invalidated=%llu",
+				   rec.snapshot_ns, rec.va_start, rec.va_size, rec.access,
+				   rec.pgd, rec.pde[0], rec.pde[1], rec.pte,
+				   rec.pt_gen, rec.invalidated_gen);
+			for (i = 0; i < LOONGGPU_RING_COUNT; i++)
+				seq_printf(m, " %llu/%llu", rec.consumed[i], rec.last_use[i]);
+		}
+		seq_putc(m, '\n');
+	}
+	drm_dev_exit(cookie);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(loonggpu_faults);
+
 static int loonggpu_state_show_access(struct seq_file *m, void *unused)
 {
 	struct loonggpu_device *adev = m->private;
@@ -94,18 +144,15 @@ static int loonggpu_state_show_access(struct seq_file *m, void *unused)
 		   ih->enabled, (u32)ih->size, ih->rptr, ih->afull_seen,
 		   ih->overruns, ih->lost_ivs);
 
-	/*
-	 * The MMU fault record: how many fault vectors arrived, how many were
-	 * resumed, and how many resumes the port refused (each of which bans the
-	 * VM).  Without this a client that quietly loses its address space has
-	 * no counter to point at.
-	 */
-	seq_printf(m, "mmu_fault: total %llu resumed %llu refused %llu pending %u\n",
-		   (unsigned long long)atomic64_read(&adev->mmu_fault_count),
-		   (unsigned long long)atomic64_read(&adev->mmu_retry_count),
-		   (unsigned long long)atomic64_read(&adev->mmu_retry_failed),
-		   (adev->mmu_fault_tail - adev->mmu_fault_head) %
+	seq_printf(m, "mmu_fault: total %lld accepted %lld failed %lld pending %u\n",
+		   atomic64_read(&adev->mmu_fault_count),
+		   atomic64_read(&adev->mmu_retry_count),
+		   atomic64_read(&adev->mmu_retry_failed),
+		   (READ_ONCE(adev->mmu_fault_tail) - READ_ONCE(adev->mmu_fault_head)) %
 			LOONGGPU_MMU_FAULT_QUEUE);
+	seq_printf(m, "vmid: host_limit %u reset_gen %d hwinf %#x gart_storage %llu usable_ptes %llu\n",
+		   adev->vmid_mgr.host_limit, atomic_read(&adev->vmid_gen), adev->hwinf,
+		   adev->gart.storage_bytes, adev->gart.usable_ptes);
 
 	seq_printf(m, "gpipe hw: wptr %u rptr %u\n",
 		   readl(adev->mmio + LOONGGPU_GPIPE_CB_WPTR),
@@ -936,6 +983,7 @@ int loonggpu_debugfs_init(struct loonggpu_device *adev)
 	if (IS_ERR_OR_NULL(dir))
 		return 0;	/* debugfs is optional; not a probe failure */
 
+	debugfs_create_file("faults", 0400, dir, adev, &loonggpu_faults_fops);
 	debugfs_create_file("state", 0444, dir, adev, &loonggpu_state_fops);
 	debugfs_create_file("recover", 0200, dir, adev, &loonggpu_recover_fops);
 	debugfs_create_file("retirement", 0400, dir, adev, &loonggpu_retirement_fops);

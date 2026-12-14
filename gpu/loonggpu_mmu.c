@@ -3,6 +3,7 @@
 #include <generated/loonggpu_spec.h>
 
 #include <linux/io.h>
+#include <linux/ktime.h>
 
 #include "loonggpu_cmd.h"
 #include "loonggpu_drv.h"
@@ -347,6 +348,72 @@ static bool loonggpu_mmu_retry_requeue(struct loonggpu_device *adev,
 	return true;
 }
 
+static void loonggpu_fault_finish(struct loonggpu_device *adev, u64 seq,
+				  const char *result, int error,
+				  const struct loonggpu_fault_record *snapshot)
+{
+	struct loonggpu_fault_record *rec = &adev->faults[seq % LOONGGPU_FAULT_HISTORY];
+	unsigned long flags;
+
+	spin_lock_irqsave(&adev->mmu_fault_lock, flags);
+	/* A burst can wrap the history while a recovery is in flight. */
+	if (rec->seq == seq) {
+		if (snapshot && snapshot->snapshot_ns) {
+			rec->snapshot_ns = snapshot->snapshot_ns;
+			rec->pgd = snapshot->pgd;
+			memcpy(rec->pde, snapshot->pde, sizeof(rec->pde));
+			rec->pte = snapshot->pte;
+			rec->pt_gen = snapshot->pt_gen;
+			rec->invalidated_gen = snapshot->invalidated_gen;
+			rec->va_start = snapshot->va_start;
+			rec->va_size = snapshot->va_size;
+			rec->access = snapshot->access;
+			memcpy(rec->consumed, snapshot->consumed, sizeof(rec->consumed));
+			memcpy(rec->last_use, snapshot->last_use, sizeof(rec->last_use));
+		}
+		rec->result = result;
+		rec->error = error;
+	}
+	spin_unlock_irqrestore(&adev->mmu_fault_lock, flags);
+}
+
+#ifdef __KERNEL__
+/* Sample only the verified owner's installed tables under both VM locks.
+ * Fault addresses are 48-bit fields, the LG200 VA is only 40 bits.
+ */
+static void loonggpu_fault_snapshot(struct loonggpu_vm *vm, u64 addr,
+				    struct loonggpu_fault_record *rec)
+{
+	struct drm_gpuva *va;
+	unsigned long flags;
+	unsigned int i;
+
+	lockdep_assert_held(&vm->lock);
+	lockdep_assert_held(&vm->pt_lock);
+	rec->snapshot_ns = ktime_get_ns();
+	rec->pgd = vm->pd_addr;
+	rec->pt_gen = vm->pt_gen;
+	rec->invalidated_gen = vm->invalidated_gen;
+	spin_lock_irqsave(&vm->consumed_gen_lock, flags);
+	memcpy(rec->consumed, vm->consumed_gen, sizeof(rec->consumed));
+	spin_unlock_irqrestore(&vm->consumed_gen_lock, flags);
+	for (i = 0; i < LOONGGPU_RING_COUNT; i++)
+		if (vm->last_use[i])
+			rec->last_use[i] = vm->last_use[i]->seqno;
+	if (addr >= BIT_ULL(LOONGGPU_VA_BITS) || !vm->root_bo || vm->gart_identity)
+		return;
+	rec->pte = loonggpu_vm_snapshot_pt(vm, addr, rec->pde);
+	drm_gpuvm_for_each_va_range(va, &vm->gpuvm, addr, addr + 1) {
+		if (!va->gem.obj || addr < va->va.addr)
+			break;
+		rec->va_start = va->va.addr;
+		rec->va_size = va->va.range;
+		rec->access = container_of(va, struct loonggpu_vm_gpuva, base)->access_flags;
+		break;
+	}
+}
+#endif
+
 static void loonggpu_mmu_retry_work(struct work_struct *work)
 {
 	struct loonggpu_device *adev =
@@ -366,6 +433,8 @@ static void loonggpu_mmu_retry_work(struct work_struct *work)
 
 	for (drained = 0; drained < count; drained++) {
 		struct loonggpu_mmu_fault_req req;
+		struct loonggpu_fault_record snapshot = {};
+		const char *result = "offline";
 		struct loonggpu_vm *vm;
 		bool have = false, owner;
 		u64 page, addr;
@@ -393,6 +462,8 @@ static void loonggpu_mmu_retry_work(struct work_struct *work)
 		if (!READ_ONCE(adev->hw_up))
 			goto out_put;
 
+		result = "lock-dropped";
+		ret = -EBUSY;
 		/* A bind may wait for this faulting job; never wait for its locks. */
 		if (!down_read_trylock(&vm->lock)) {
 			if (loonggpu_mmu_retry_requeue(adev, &req)) {
@@ -429,13 +500,21 @@ static void loonggpu_mmu_retry_work(struct work_struct *work)
 			vm->residency_epoch == req.residency_epoch &&
 			(!req.pasid || req.pasid == READ_ONCE(vm->pasid));
 		spin_unlock_irqrestore(&adev->vmid_lock, flags);
+		result = "stale-owner";
+		ret = -ESTALE;
 		if (!owner || READ_ONCE(vm->banned))
 			goto out_pt;
 
 		page = adev->gpu_page_size ? adev->gpu_page_size : PAGE_SIZE;
 		addr = req.addr & ~(page - 1);
+#ifdef __KERNEL__
+		loonggpu_fault_snapshot(vm, addr, &snapshot);
+#endif
 		if (!loonggpu_vm_range_mapped(vm, addr, page) ||
 		    vm->fault_retries >= LOONGGPU_MMU_RETRY_BUDGET) {
+			ret = -EFAULT;
+			result = vm->fault_retries >= LOONGGPU_MMU_RETRY_BUDGET ?
+				 "budget" : "unmapped";
 #ifdef __KERNEL__
 			loonggpu_vm_ban_reason(vm, LOONGGPU_VM_DEAD_FAULT, -EFAULT);
 #else
@@ -452,10 +531,13 @@ static void loonggpu_mmu_retry_work(struct work_struct *work)
 #endif
 
 		/* Failed invalidation cannot make a retry against stale tables safe. */
+		result = "flush-failed";
 		ret = loonggpu_mmu_flush_vmid(adev, req.vmid);
-		if (!ret)
+		if (!ret) {
+			result = "retry-failed";
 			ret = loonggpu_mmu_exec(adev, LOONGGPU_ICMD32_SOP_MMU_RETRY, 0,
 						(req.port << 16) | (req.vmid << 8), 0);
+		}
 		if (ret) {
 #ifdef __KERNEL__
 			loonggpu_vm_ban_reason(vm, LOONGGPU_VM_DEAD_FAULT, ret);
@@ -467,6 +549,7 @@ static void loonggpu_mmu_retry_work(struct work_struct *work)
 					     req.vmid, req.port, ret);
 		} else {
 			/* Command acceptance is not proof of forward execution progress. */
+			result = "accepted";
 			atomic64_inc(&adev->mmu_retry_count);
 #ifdef __KERNEL__
 			mutex_lock(&vm->pt_lock);
@@ -490,6 +573,7 @@ static void loonggpu_mmu_retry_work(struct work_struct *work)
 #endif
 		up_read(&vm->lock);
 out_put:
+		loonggpu_fault_finish(adev, req.seq, result, ret, &snapshot);
 		if (ret)
 			atomic64_inc(&adev->mmu_retry_failed);
 		drm_gpuvm_put(&vm->gpuvm);
@@ -540,6 +624,11 @@ void loonggpu_mmu_fault_quiesce(struct loonggpu_device *adev)
 		struct loonggpu_mmu_fault_req *req =
 			&adev->mmu_fault_q[adev->mmu_fault_head];
 
+		struct loonggpu_fault_record *rec =
+			&adev->faults[req->seq % LOONGGPU_FAULT_HISTORY];
+
+		if (rec->seq == req->seq)
+			rec->result = "quiesced";
 		pending[count++] = req->vm;
 		req->vm = NULL;
 		adev->mmu_fault_head =
@@ -572,27 +661,48 @@ bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev,
 	struct loonggpu_mmu_fault_req *req;
 	struct loonggpu_vm *vm;
 	unsigned long flags;
+	struct loonggpu_fault_record *rec;
 	bool queued = false;
 
 	atomic64_inc(&adev->mmu_fault_count);
-
-	if (!vmid || vmid >= LOONGGPU_NUM_VMID)
-		return false;
-	/* No other path nests these locks in the reverse order. */
 	spin_lock_irqsave(&adev->mmu_fault_lock, flags);
+	adev->fault_seq++;
+	rec = &adev->faults[adev->fault_seq % LOONGGPU_FAULT_HISTORY];
+	*rec = (struct loonggpu_fault_record) {
+		.seq = adev->fault_seq,
+		.irq_ns = ktime_get_ns(),
+		.addr = addr,
+		.dw = { iv->src_data[3], iv->src_data[2], iv->src_data[0], iv->src_data[1] },
+		.reset_gen = atomic_read(&adev->vmid_gen),
+		.result = "no-owner",
+	};
+	if (!vmid || vmid >= LOONGGPU_NUM_VMID) {
+		rec->result = !vmid ? "kernel-reset" : "invalid-vmid";
+		spin_unlock_irqrestore(&adev->mmu_fault_lock, flags);
+		return false;
+	}
+	if (vmid >= adev->vmid_mgr.host_limit)
+		rec->result = "firmware-reset";
 	spin_lock(&adev->vmid_lock);
 	vm = adev->vmid_vm[vmid];
 	if (!vm || READ_ONCE(vm->banned))
 		goto out_owner;
+	rec->vm_id = vm->id;
+	rec->owner_pasid = READ_ONCE(vm->pasid);
+	rec->owner_epoch = vm->owner_epoch;
+	rec->residency_epoch = vm->residency_epoch;
 	/* A delayed IV may have arrived after the slot changed hands.
 	 * Graphics-only contexts can report PASID zero. A nonzero tag
 	 * must agree before we can attribute even a policy rejection.
 	 */
-	if (iv->pasid && iv->pasid != READ_ONCE(vm->pasid))
+	rec->result = "pasid-mismatch";
+	if (iv->pasid && iv->pasid != rec->owner_pasid)
 		goto out_owner;
+	rec->result = "offline";
 	if (adev->mmu_retry_quiescing || !READ_ONCE(adev->hw_up))
 		goto out_owner;
 	if (!READ_ONCE(loonggpu_mmu_fault_retry_enable)) {
+		rec->result = "disabled";
 #ifdef __KERNEL__
 		loonggpu_vm_ban_reason(vm, LOONGGPU_VM_DEAD_FAULT, -EFAULT);
 #else
@@ -600,6 +710,7 @@ bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev,
 #endif
 		goto out_owner;
 	}
+	rec->result = "queue-full";
 	/* Backpressure alone cannot establish that this VM is faulty. */
 	if ((adev->mmu_fault_tail + 1) % LOONGGPU_MMU_FAULT_QUEUE ==
 	    adev->mmu_fault_head)
@@ -607,6 +718,8 @@ bool loonggpu_mmu_fault_retry(struct loonggpu_device *adev,
 	/* Only an accepted request takes a reference; release in process context. */
 	drm_gpuvm_get(&vm->gpuvm);
 	req = &adev->mmu_fault_q[adev->mmu_fault_tail];
+	rec->result = "queued";
+	req->seq = rec->seq;
 	req->vm = vm;
 	req->vmid = vmid;
 	req->residency_epoch = vm->residency_epoch;

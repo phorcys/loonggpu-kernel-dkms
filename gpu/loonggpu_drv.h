@@ -57,8 +57,24 @@ struct loonggpu_ih {
 	u32 lost_ivs;
 };
 
+#define LOONGGPU_FAULT_HISTORY 32
+
+/* No borrowed VM or BO pointers survive the worker. */
+struct loonggpu_fault_record {
+	u64 seq, irq_ns, snapshot_ns, addr;
+	u64 owner_epoch, residency_epoch;
+	u64 pgd, pde[2], pte, pt_gen, invalidated_gen;
+	u64 va_start, va_size;
+	u64 consumed[LOONGGPU_RING_COUNT];
+	u64 last_use[LOONGGPU_RING_COUNT];
+	u32 dw[4], reset_gen, vm_id, owner_pasid, access;
+	const char *result; /* static string */
+	int error;
+};
+
 /* One reported MMU fault waiting for its resume. */
 struct loonggpu_mmu_fault_req {
+	u64 seq;
 	/* Owned reference captured when the fault is admitted. */
 	struct loonggpu_vm *vm;
 	u32 vmid;
@@ -187,6 +203,8 @@ struct loonggpu_device {
 	struct delayed_work mmu_retry_work;
 	spinlock_t mmu_fault_lock;
 	struct loonggpu_mmu_fault_req mmu_fault_q[LOONGGPU_MMU_FAULT_QUEUE];
+	u64 fault_seq;
+	struct loonggpu_fault_record faults[LOONGGPU_FAULT_HISTORY];
 	u32 mmu_fault_head;
 	u32 mmu_fault_tail;
 	/* Queue admission, protected by mmu_fault_lock. */

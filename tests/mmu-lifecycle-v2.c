@@ -48,6 +48,8 @@ struct delayed_work { struct work_struct work; };
 struct drm_gpuvm { int refs; };
 struct loonggpu_vm {
 	struct drm_gpuvm gpuvm;
+	u32 id;
+	u64 owner_epoch;
 	pthread_rwlock_t lock;
 	pthread_mutex_t pt_lock;
 	bool banned;
@@ -55,9 +57,16 @@ struct loonggpu_vm {
 	u64 residency_epoch;
 	unsigned int fault_retries;
 };
+#define LOONGGPU_RING_COUNT 4
+#define ktime_get_ns() 1
+#define atomic_read(ptr) (*(ptr))
 #include "fault-type.inc"
 struct loonggpu_device {
 	struct delayed_work mmu_retry_work;
+	struct { unsigned int host_limit; } vmid_mgr;
+	u32 vmid_gen;
+	u64 fault_seq;
+	struct loonggpu_fault_record faults[LOONGGPU_FAULT_HISTORY];
 	spinlock_t mmu_fault_lock, vmid_lock;
 	struct loonggpu_mmu_fault_req mmu_fault_q[LOONGGPU_MMU_FAULT_QUEUE];
 	u32 mmu_fault_head, mmu_fault_tail;
@@ -261,6 +270,8 @@ static void owner_tests(void)
 	loonggpu_mmu_fault_retry_enable = false;
 	assert(!loonggpu_mmu_fault_retry(&dev, &old, 0x4000));
 	assert(!vm.banned && !pending && vm.gpuvm.refs == 1);
+	assert(!strcmp(dev.faults[dev.fault_seq % LOONGGPU_FAULT_HISTORY].result,
+		       "pasid-mismatch"));
 	loonggpu_mmu_fault_retry_enable = true;
 	vm.pasid = old.pasid;
 	assert(loonggpu_mmu_fault_retry(&dev, &old, 0x4000));
@@ -380,6 +391,7 @@ int main(void)
 	assert(!pthread_rwlock_init(&replacement.lock, NULL));
 	assert(!pthread_mutex_init(&replacement.pt_lock, NULL));
 	dev.vmid_vm[1] = &vm;
+	dev.vmid_mgr.host_limit = 4;
 	loonggpu_mmu_fault_init(&dev);
 	assert(dev.mmu_retry_quiescing);
 	loonggpu_mmu_fault_resume(&dev);
@@ -454,5 +466,11 @@ int main(void)
 	assert(vm.gpuvm.refs == 1 && vm.fault_retries == 8);
 	puts("PASS: bounded drain retains next request, successful commands cannot refill budget");
 	owner_tests();
+	const u64 first = dev.fault_seq;
+	for (unsigned i = 0; i < LOONGGPU_FAULT_HISTORY; i++)
+		assert(!queue_fault(&dev, 0, 2, i));
+	loonggpu_fault_finish(&dev, first, "late", 0, NULL);
+	assert(!strcmp(dev.faults[first % LOONGGPU_FAULT_HISTORY].result, "kernel-reset"));
+	puts("PASS: late retry completion cannot overwrite a wrapped history slot");
 	return 0;
 }

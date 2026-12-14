@@ -873,8 +873,8 @@ void loonggpu_vm_pt_free_pending_locked(struct loonggpu_vm *vm)
 }
 
 /* Hardware walkers and diagnostics only see installed directories. */
-static int loonggpu_vm_get_leaf(struct loonggpu_vm *vm, u64 va,
-				struct loonggpu_bo **leaf)
+static int loonggpu_vm_walk(struct loonggpu_vm *vm, u64 va,
+				struct loonggpu_bo **leaf, u64 *pde)
 {
 	struct loonggpu_bo *cur = vm->root_bo;
 	unsigned int lvl;
@@ -884,6 +884,8 @@ static int loonggpu_vm_get_leaf(struct loonggpu_vm *vm, u64 va,
 				   loonggpu_level_mask(lvl);
 		u64 entry = loonggpu_bo_read64(cur, idx);
 
+		if (pde)
+			pde[lvl] = entry;
 		if (!(entry & LOONGGPU_PTE_VALID))
 			return -ENOENT;
 		cur = loonggpu_vm_pt_by_addr(vm, loonggpu_pte_addr(entry));
@@ -892,6 +894,25 @@ static int loonggpu_vm_get_leaf(struct loonggpu_vm *vm, u64 va,
 	}
 	*leaf = cur;
 	return 0;
+}
+
+static int loonggpu_vm_get_leaf(struct loonggpu_vm *vm, u64 va,
+				struct loonggpu_bo **leaf)
+{
+	return loonggpu_vm_walk(vm, va, leaf, NULL);
+}
+
+u64 loonggpu_vm_snapshot_pt(struct loonggpu_vm *vm, u64 va, u64 pde[2])
+{
+	struct loonggpu_bo *leaf;
+
+	lockdep_assert_held(&vm->pt_lock);
+	BUILD_BUG_ON(LOONGGPU_LEVELS != 3);
+	if (!vm->root_bo || vm->gart_identity || va >= LOONGGPU_VA_RANGE ||
+	    loonggpu_vm_walk(vm, va, &leaf, pde))
+		return 0;
+	return loonggpu_bo_read64(leaf, (va >> LOONGGPU_PAGE_SHIFT) &
+				  (LOONGGPU_PTE_COUNT - 1));
 }
 
 /* Reserve every path component in GPUVM, without any PDE/PTE writes. */
