@@ -27,8 +27,12 @@ def verify(case, directory):
     if case == 'ib-offset':
         ib[page:page + 64] = packet
     elif case == 'ib-pages':
-        ib[page:2 * page] = packet * (page // 64)
-        alternate = alternate[:2 * page] + packet + alternate[2 * page + 64:]
+        def half_copy(offset):
+            return struct.pack('<16I', 0x800001, 0x101, 0x11000,
+                               src + offset, 0, dst + offset, 0,
+                               size // 2, size // 2, 3, *([0] * 6))
+        ib[page:page + 64] = half_copy(0)
+        alternate = alternate[:2 * page] + half_copy(size // 2) + alternate[2 * page + 64:]
     else:
         ib[:64] = packet
     ib = bytes(ib)

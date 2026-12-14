@@ -88,10 +88,18 @@ static void prepare(struct buffer b[4], uint8_t expected[4][BO_SIZE], enum repla
 		fail("fixed copy encoder");
 	}
 	if (mode == IB_PAGES) {
-		/* Exactly 257 copies: one full IB page and one packet in another BO. */
-		for (unsigned int off = PAGE_BYTES; off < 2 * PAGE_BYTES; off += sizeof(packet))
-			memcpy(expected[2] + off, packet, sizeof(packet));
-		memcpy(expected[3] + 2 * PAGE_BYTES, packet, sizeof(packet));
+		/* Each XDMA IB must be page-aligned and smaller than a page.
+		 * Use two IBs from distinct BOs, each writing a different half.
+		 */
+		for (unsigned int i = 0; i < 2; i++) {
+			unsigned int off = i * (BO_SIZE / 2);
+
+			if (loonggpu_xdma_encode_copy(packet, LOONGGPU_XDMA_PACKET_DW,
+						      b[0].va + off, b[1].va + off,
+						      BO_SIZE / 2) != LOONGGPU_XDMA_PACKET_DW)
+				fail("half copy encoder");
+			memcpy(expected[2 + i] + (i + 1) * PAGE_BYTES, packet, sizeof(packet));
+		}
 	} else {
 		memcpy(expected[2] + (mode == IB_OFFSET ? PAGE_BYTES : 0), packet, sizeof(packet));
 	}
@@ -285,11 +293,13 @@ int main(int argc, char **argv)
 	if (mode >= PENDING_REPLACE) {
 		finish_pending(dir, b, mode, timeline, input_fd, output_fd);
 	} else {
-		struct drm_loonggpu_exec_ib ib = { .addr = b[2].va,
-			.size_dw = mode == IB_PAGES ? PAGE_BYTES / 4 + LOONGGPU_XDMA_PACKET_DW :
-				LOONGGPU_XDMA_PACKET_DW };
+		struct drm_loonggpu_exec_ib ib[2] = {
+			{ .addr = b[2].va, .size_dw = LOONGGPU_XDMA_PACKET_DW },
+			{ .addr = b[2].va + PAGE_BYTES, .size_dw = LOONGGPU_XDMA_PACKET_DW },
+		};
 		struct drm_loonggpu_exec exec = {
-			.queue_id = queue.queue_id, .ibs = (uintptr_t)&ib, .ib_count = 1,
+			.queue_id = queue.queue_id, .ibs = (uintptr_t)ib,
+			.ib_count = mode == IB_PAGES ? 2 : 1,
 			.in_syncobjs = (uintptr_t)&sync[0], .in_syncobj_count = 1,
 			.out_syncobjs = (uintptr_t)&sync[1], .out_syncobj_count = 1,
 		};
