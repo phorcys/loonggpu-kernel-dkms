@@ -182,6 +182,18 @@ static int loonggpu_device_query(struct drm_device *dev, void *data,
 	case DRM_LOONGGPU_PARAM_FAMILY:
 		value = adev->family;
 		break;
+	case DRM_LOONGGPU_PARAM_CHIP_ID:
+		value = adev->chip->chip_id;
+		break;
+	case DRM_LOONGGPU_PARAM_CORE_GEN:
+		value = adev->chip->core_gen;
+		break;
+	case DRM_LOONGGPU_PARAM_COMMAND_ABI:
+		value = adev->chip->command_abi;
+		break;
+	case DRM_LOONGGPU_PARAM_SHADER_ABI:
+		value = adev->chip->shader_abi;
+		break;
 	case DRM_LOONGGPU_PARAM_NUM_CU:
 		value = adev->num_cu;
 		break;

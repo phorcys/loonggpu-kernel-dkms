@@ -91,6 +91,15 @@ struct loonggpu_mmu_fault_req {
 /* Faults a single drain may resume; also the size of that queue. */
 #define LOONGGPU_MMU_FAULT_QUEUE	8u
 
+/* Immutable PCI platform profile, confirmed by HWINF before firmware load. */
+struct loonggpu_chip_info {
+	u32 family, chip_id, core_gen;
+	u32 command_abi, shader_abi;
+	u32 num_cu, va_bits, dma_bits;
+	u32 ih_size_field;
+	const char *firmware;
+};
+
 struct loonggpu_device {
 	struct drm_device drm;
 	struct pci_dev *pdev;
@@ -109,6 +118,7 @@ struct loonggpu_device {
 	void __iomem *mmio;
 
 	/* Discovered capabilities; the only place code may branch on them. */
+	const struct loonggpu_chip_info *chip;
 	u32 family;
 	u32 hwinf;
 	u32 num_cu;

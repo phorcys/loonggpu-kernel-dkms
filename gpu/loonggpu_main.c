@@ -198,6 +198,21 @@ MODULE_PARM_DESC(take_over_console,
 
 /* LG211 shares 7a35 but needs its own firmware and IH encoding. */
 #define LOONGGPU_HWINF 0x8c
+#define LOONGGPU_LG200_FW "loonggpu/lg200_cp.bin"
+MODULE_FIRMWARE(LOONGGPU_LG200_FW);
+
+static const struct loonggpu_chip_info lg200 = {
+	.family = LOONGGPU_FAMILY_LG200,
+	.chip_id = DRM_LOONGGPU_CHIP_LG200,
+	.core_gen = DRM_LOONGGPU_CORE_LG200,
+	.command_abi = DRM_LOONGGPU_COMMAND_ABI_LG200_V1,
+	.shader_abi = DRM_LOONGGPU_SHADER_ABI_LG200_V1,
+	.num_cu = 2,
+	.va_bits = LOONGGPU_VA_BITS,
+	.dma_bits = 40,
+	.ih_size_field = 0xbu << 4, /* 2048 16-byte IVs */
+	.firmware = LOONGGPU_LG200_FW,
+};
 
 static int loonggpu_check_hwinf(u32 hwinf)
 {
@@ -207,6 +222,7 @@ static int loonggpu_check_hwinf(u32 hwinf)
 static int loonggpu_pci_probe(struct pci_dev *pdev,
 			      const struct pci_device_id *id)
 {
+	const struct loonggpu_chip_info *chip = (const void *)id->driver_data;
 	struct loonggpu_device *adev;
 	u64 gtt_end;
 	bool private_vm;
@@ -218,6 +234,8 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 	 * DKMS bypasses Kconfig, so reject unsupported hosts before touching PCI
 	 * resources, linking the display supplier or evicting its console.
 	 */
+	if (!chip || pdev->device != LOONGGPU_PCI_GPU_LG200)
+		return -ENODEV;
 	if (PAGE_SIZE != LOONGGPU_PAGE_SIZE)
 		return dev_err_probe(&pdev->dev, -ENODEV,
 				     "requires 16 KiB CPU pages\n");
@@ -238,7 +256,7 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 
 	pci_set_master(pdev);
 
-	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(40));
+	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(chip->dma_bits));
 	if (ret)
 		return ret;
 
@@ -256,7 +274,8 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 		return ret;
 
 	adev->pdev = pdev;
-	adev->va_bits = 40;
+	adev->chip = chip;
+	adev->va_bits = chip->va_bits;
 	adev->gpu_page_size = LOONGGPU_PAGE_SIZE;
 	adev->vram_size = SZ_1G;
 	gtt_end = loonggpu_vm_gtt_end();
@@ -311,8 +330,8 @@ static int loonggpu_pci_probe(struct pci_dev *pdev,
 				     "unsupported %04x rev %02x HWINF %#x (%s)\n",
 				     pdev->device, pdev->revision, adev->hwinf,
 				     (adev->hwinf & 0xfff) == 0x211 ? "LG211" : "unknown");
-	adev->family = LOONGGPU_FAMILY_LG200;
-	adev->num_cu = 2;
+	adev->family = chip->family;
+	adev->num_cu = chip->num_cu;
 	dev_info(&pdev->dev, "LG200 %04x rev %02x HWINF %#x\n",
 		 pdev->device, pdev->revision, adev->hwinf);
 
@@ -618,7 +637,8 @@ static void loonggpu_pci_remove(struct pci_dev *pdev)
 }
 
 static const struct pci_device_id loonggpu_pci_ids[] = {
-	{ PCI_DEVICE(LOONGGPU_PCI_VENDOR, LOONGGPU_PCI_GPU_LG200) },
+	{ PCI_DEVICE(LOONGGPU_PCI_VENDOR, LOONGGPU_PCI_GPU_LG200),
+	  .driver_data = (kernel_ulong_t)&lg200 },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, loonggpu_pci_ids);

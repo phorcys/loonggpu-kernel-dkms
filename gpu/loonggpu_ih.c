@@ -32,7 +32,7 @@
 #define LOONGGPU_SOP_EXC_HBEQ		4
 
 #define LOONGGPU_INT_CFG0_ENABLE	BIT(0)
-#define LOONGGPU_INT_CFG0_SIZE_2048	(0xbu << 4)
+static_assert(LOONGGPU_IH_RING_SIZE == 2048 * LOONGGPU_IH_IV_BYTES);
 #define LOONGGPU_INT_CFG0_UMAP		BIT(8)
 #define LOONGGPU_INT_CFG0_MAP		(0u << 8)
 #define LOONGGPU_INT_CFG0_VMID		(0u << 9)
@@ -126,7 +126,7 @@ int loonggpu_ih_init(struct loonggpu_device *adev)
 	memset(ih->ring, 0, ih->size);
 	ih->rptr = 0;
 	flags = LOONGGPU_INT_CFG0_ENABLE | LOONGGPU_INT_CFG0_VMID |
-		LOONGGPU_INT_CFG0_SIZE_2048;
+		adev->chip->ih_size_field;
 	if (ih->ring_bo) {
 		gpu_addr = loonggpu_bo_gpu_offset(ih->ring_bo);
 		flags |= LOONGGPU_INT_CFG0_MAP;

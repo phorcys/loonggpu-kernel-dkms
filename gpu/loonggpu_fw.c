@@ -29,9 +29,6 @@
 #define LOONGGPU_EC_CTRL_STOP	0x00
 
 #define LOONGGPU_FW_MAX_SIZE	0x10000
-#define LOONGGPU_FW_NAME	"loonggpu/lg200_cp.bin"
-
-MODULE_FIRMWARE(LOONGGPU_FW_NAME);
 
 static int loonggpu_fw_wait_done(struct loonggpu_device *adev)
 {
@@ -51,7 +48,7 @@ int loonggpu_fw_load(struct loonggpu_device *adev)
 	int ret, i;
 	u32 wptr;
 
-	ret = request_firmware(&fw, LOONGGPU_FW_NAME, adev->drm.dev);
+	ret = request_firmware(&fw, adev->chip->firmware, adev->drm.dev);
 	if (ret)
 		return ret;
 

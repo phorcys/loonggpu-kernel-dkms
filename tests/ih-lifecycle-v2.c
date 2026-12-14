@@ -45,6 +45,7 @@ struct loonggpu_ring { int id; bool ready; };
 struct loonggpu_reset { unsigned int lock; bool recovery_fault; };
 struct pci_dev { bool bus_master; };
 struct loonggpu_device {
+	const struct test_chip { u32 ih_size_field; } *chip;
 	struct pci_dev *pdev;
 	struct loonggpu_reset *reset;
 	struct { void *dev; } drm;
@@ -319,7 +320,8 @@ static void loonggpu_mmu_fault_resume(struct loonggpu_device *adev)
 
 static void setup(struct loonggpu_device *adev)
 {
-	*adev = (struct loonggpu_device){0};
+	static const struct test_chip chip = { .ih_size_field = 0xb0 };
+	*adev = (struct loonggpu_device){ .chip = &chip };
 	active = adev;
 	reset = (struct loonggpu_reset){0};
 	adev->reset = &reset;
