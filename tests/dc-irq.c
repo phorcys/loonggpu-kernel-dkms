@@ -55,6 +55,7 @@ struct test_ops {
 };
 struct loonggpu_dc_hw {
 	const struct test_ops *ops;
+	struct { bool valid; } boot_link[2];
 	const struct loonggpu_dc_regs *regs;
 	void *mmio;
 	struct pci_dev *pdev;
@@ -282,7 +283,48 @@ static void drm_kms_helper_poll_enable(struct drm_device *drm)
 	assert(drm->mode_config.poll_enabled && !drm->mode_config.suspend_state);
 }
 
+#define DPCD_REV 0
+#define dev_dbg(...) ((void)0)
+static int aux_error, aux_busy, aux_waits;
+static void lg200_dp_restore_source(struct loonggpu_dc_hw *hw, int link)
+{
+	assert(hw->boot_link[link].valid);
+	aux_waits++;
+}
+static void lg200_dp_aux_power_on(struct loonggpu_dc_hw *hw, int link)
+{
+	assert(aux_waits);
+}
+static int lg200_aux_xfer_locked(struct loonggpu_dc_hw *hw, int link, bool read,
+				  u32 addr, u8 len, u8 *buf)
+{
+	assert(read && !addr && len == 1);
+	if (aux_busy-- > 0)
+		return aux_error;
+	*buf = 0x12;
+	return 0;
+}
 #include "dc-irq.inc"
+
+static void test_panel_wakeup(void)
+{
+	struct loonggpu_dc_hw hw = { .link_type = { LOONGGPU_DC_LINK_EDP,
+						 LOONGGPU_DC_LINK_DP } };
+	u8 revision;
+
+	hw.boot_link[0].valid = true;
+	aux_busy = 1;
+	aux_error = -EIO;
+	assert(!lg200_dp_read_revision(&hw, 0, &revision));
+	assert(revision == 0x12 && aux_waits == 1);
+	aux_waits = 0;
+	aux_busy = 10;
+	assert(lg200_dp_read_revision(&hw, 1, &revision) == -EIO && !aux_waits);
+	aux_error = -EPROTO;
+	assert(lg200_dp_read_revision(&hw, 0, &revision) == -EPROTO && !aux_waits);
+	aux_error = -EIO;
+	assert(lg200_dp_read_revision(&hw, 0, &revision) == -EIO && aux_waits == 1);
+}
 
 static void reset(struct loonggpu_display *disp, struct loonggpu_dc_hw *hw)
 {
@@ -299,6 +341,7 @@ static void reset(struct loonggpu_display *disp, struct loonggpu_dc_hw *hw)
 }
 int main(void)
 {
+	test_panel_wakeup();
 	const struct loonggpu_dc_regs layout = {
 		.global = { .intr = 0, .intr_1 = 1, .intr_en = 2 },
 	};

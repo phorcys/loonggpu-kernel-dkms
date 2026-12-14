@@ -701,6 +701,43 @@ static int lg200_dp_sink_power_cycle(struct loonggpu_dc_hw *hw, int link)
 	return 0;
 }
 
+static void lg200_dp_restore_source(struct loonggpu_dc_hw *hw, int link)
+{
+	const struct loonggpu_dc_dp_regs *dp = &hw->regs->dp[loonggpu_dc_dp_index(hw, link)];
+
+	loonggpu_dc_write32(hw, dp->link_cfg1, hw->boot_link[link].link_cfg1);
+	loonggpu_dc_write32(hw, dp->link_cfg4, hw->boot_link[link].link_cfg4);
+	loonggpu_dc_write32(hw, dp->phy_cfg0, hw->boot_link[link].phy_cfg0);
+	loonggpu_dc_write32(hw, dp->phy_cfg12, hw->boot_link[link].phy_cfg12);
+
+	loonggpu_dc_write32(hw, dp->link_cfg0, 0x3830038b);
+	{
+		u32 cur = loonggpu_dc_read32(hw, dp->link_cfg0);
+
+		loonggpu_dc_write32(hw, dp->link_cfg0, cur | (0x3 << 20));
+	}
+}
+
+/* After S3 the local AUX enables can read back correctly while every
+ * monitor remains silent. Restore the known working source once, before
+ * any DPCD writes. Only an embedded panel has a fixed boot link.
+ */
+static int lg200_dp_read_revision(struct loonggpu_dc_hw *hw, int link, u8 *rev)
+{
+	int ret = lg200_aux_xfer_locked(hw, link, true, DPCD_REV, 1, rev);
+
+	if (ret != -EIO || hw->link_type[link] != LOONGGPU_DC_LINK_EDP ||
+	    !hw->boot_link[link].valid)
+		return ret;
+
+	lg200_dp_restore_source(hw, link);
+	lg200_dp_aux_power_on(hw, link);
+	ret = lg200_aux_xfer_locked(hw, link, true, DPCD_REV, 1, rev);
+	dev_dbg(&hw->pdev->dev, "link %d DPCD revision after source restore: %d\n",
+		link, ret);
+	return ret;
+}
+
 static int lg200_dp_train_setup(struct loonggpu_dc_hw *hw, int link,
 				struct lg200_dp_param *param)
 {
@@ -712,7 +749,7 @@ static int lg200_dp_train_setup(struct loonggpu_dc_hw *hw, int link,
 	lg200_dp_aux_power_on(hw, link);
 
 	/* DPCD revision is readable in D3; SET_POWER only exists from DP 1.1. */
-	ret = lg200_aux_xfer_locked(hw, link, true, DPCD_REV, 1, &caps[0]);
+	ret = lg200_dp_read_revision(hw, link, &caps[0]);
 	if (ret)
 		return ret;
 	if (caps[0] >= DP_DPCD_REV_11) {
@@ -1432,7 +1469,6 @@ static void lg200_dp_apply_overrides(struct loonggpu_dc_hw *hw, int link)
  */
 static void lg200_dp_restore_boot_link(struct loonggpu_dc_hw *hw, int link)
 {
-	const struct loonggpu_dc_dp_regs *dp = &hw->regs->dp[loonggpu_dc_dp_index(hw, link)];
 	u8 v;
 
 	if (!hw->boot_link[link].valid)
@@ -1445,17 +1481,7 @@ static void lg200_dp_restore_boot_link(struct loonggpu_dc_hw *hw, int link)
 	v = 0;
 	lg200_aux_xfer_locked(hw, link, false, DPCD_TRAINING_PATTERN_SET, 1, &v);
 
-	loonggpu_dc_write32(hw, dp->link_cfg1, hw->boot_link[link].link_cfg1);
-	loonggpu_dc_write32(hw, dp->link_cfg4, hw->boot_link[link].link_cfg4);
-	loonggpu_dc_write32(hw, dp->phy_cfg0, hw->boot_link[link].phy_cfg0);
-	loonggpu_dc_write32(hw, dp->phy_cfg12, hw->boot_link[link].phy_cfg12);
-
-	loonggpu_dc_write32(hw, dp->link_cfg0, 0x3830038b);
-	{
-		u32 cur = loonggpu_dc_read32(hw, dp->link_cfg0);
-
-		loonggpu_dc_write32(hw, dp->link_cfg0, cur | (0x3 << 20));
-	}
+	lg200_dp_restore_source(hw, link);
 
 	DRM_WARN("LG200 DP: link %d restored to the firmware's link (%u lanes @ 0x%02x), pipe stays off\n",
 		 link, (hw->boot_link[link].link_cfg1 >> 8) & 0xff,

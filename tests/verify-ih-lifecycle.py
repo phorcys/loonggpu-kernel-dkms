@@ -32,8 +32,10 @@ parts.extend(extract_function(reset, name) for name in
 display = (gpu / "loonggpu_display.c").read_text()
 dc_hw = (gpu / "loonggpu_dc_hw.c").read_text()
 lg200 = (gpu / "loonggpu_dc_lg200.c").read_text()
+dp = (gpu / "loonggpu_dc_dp.c").read_text()
 display_parts = [display[display.index("#define LOONGGPU_DC_IRQ_VSYNC0"):
                          display.index("static void loonggpu_dc_hpd_work")],
+                 extract_function(dp, "lg200_dp_read_revision"),
                  extract_function(lg200, "lg200_irq_quiesce"),
                  extract_function(lg200, "lg200_irq_install"),
                  extract_function(lg200, "lg200_irq_remove"),
